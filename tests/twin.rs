@@ -168,3 +168,28 @@ fn sync_discovers_ports_not_in_package() {
     // repeating a snapshot is quiet
     assert!(t.apply_port_snapshot("sw01", &snap).unwrap().is_empty());
 }
+
+#[test]
+fn twin_without_package_from_switches() {
+    use std::collections::BTreeMap;
+    let topo: BTreeMap<String, tsn_twin::package::TopoNode> =
+        serde_json::from_str(r#"{"sw01": {"type": "sw", "ip": "10.0.0.1", "username": "root"}, "S1": {"type": "end-station"}}"#).unwrap();
+    let mut t = NetworkTwin::from_topology(Some(&topo), 320, "sw0", ReplayParams::default());
+    assert!(!t.has_flows());
+    assert_eq!(t.switches.len(), 1);
+    // sync reports a gated port and an unconfigured one
+    let snap = PortSnapshot {
+        iface: "sw0p4".into(), gate_enabled: true, config_pending: false, cycle_ns: CYCLE,
+        config_change_time: ANCHOR, tick_ns: Some(320),
+        oper_list: parse_cfg("sgs 48000 0x3F\nsgs 48000 0x80").unwrap(),
+    };
+    t.apply_port_snapshot("sw01", &snap).unwrap();
+    let off = PortSnapshot { iface: "sw0p2".into(), gate_enabled: false, cycle_ns: 0, config_change_time: 0, oper_list: vec![], ..snap };
+    t.apply_port_snapshot("sw01", &off).unwrap();
+    let st = t.port_state("sw01-p4", ANCHOR + 50_000).unwrap();
+    assert_eq!(st.gate_mask, 0x80);
+    assert!(matches!(st.activity, Activity::TtOpenUnused { .. }));
+    let w = t.windows("sw01-p4", ANCHOR, ANCHOR + CYCLE, Some(7), 10).unwrap();
+    assert_eq!((w[0].open_ref - ANCHOR, w[0].close_ref - ANCHOR), (48_000, 96_000));
+    assert!(matches!(t.port_state("sw01-p2", ANCHOR).unwrap().activity, Activity::GatesDisabled));
+}

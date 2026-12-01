@@ -24,7 +24,8 @@ struct Cli {
 
 #[derive(Args)]
 struct Common {
-    /// Schedule package directory (schedule.json + gcl/*.cfg [+ basetime.json])
+    /// Schedule package directory (schedule.json + gcl/*.cfg [+ basetime.json]). Optional: without
+    /// it the twin is built from what the switches report (windows, clocks), with no frame predictions
     #[arg(long, global = true)]
     pkg: Option<PathBuf>,
     /// Topology JSON (switch IPs/usernames; passwords are never read)
@@ -138,18 +139,33 @@ enum Cmd {
     },
 }
 
+static NO_FLOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn build(c: &Common) -> Result<NetworkTwin> {
-    let Some(pkg_dir) = &c.pkg else { bail!("--pkg <schedule package dir> is required") };
-    let pkg = Package::load(pkg_dir)?;
     let topo = c.topology.as_ref().map(|p| load_topology(p)).transpose()?;
     let rp = ReplayParams { hop_delay_ns: c.hop_delay_ns, guard_ns: c.guard_ns, ..Default::default() };
-    let mut twin = NetworkTwin::from_package(&pkg, topo.as_ref(), c.tick_ns, &c.port_prefix, rp)?;
+    let mut twin = match &c.pkg {
+        Some(dir) => NetworkTwin::from_package(&Package::load(dir)?, topo.as_ref(), c.tick_ns, &c.port_prefix, rp)?,
+        None => NetworkTwin::from_topology(topo.as_ref(), c.tick_ns, &c.port_prefix, rp),
+    };
+    NO_FLOWS.store(!twin.has_flows(), std::sync::atomic::Ordering::Relaxed);
     if let Some(st) = &c.state {
         if st.exists() {
             twin.load_state(st)?;
         }
     }
+    if c.pkg.is_none() && c.state.is_none() && c.topology.is_none() {
+        bail!("give --pkg, or --topology (for sync) / --state (for queries) to build the twin from the switches");
+    }
     Ok(twin)
+}
+
+/// Commands that predict frames need the package's flows.
+fn need_pkg(c: &Common, what: &str) -> Result<()> {
+    if c.pkg.is_none() {
+        bail!("{what} needs --pkg: the flows come from the package's schedule.json; the switches don't know them");
+    }
+    Ok(())
 }
 
 fn us(ns: f64) -> String {
@@ -166,6 +182,9 @@ fn activity_str(a: &Activity, t: Ns) -> String {
         ),
         Activity::TtReservedIdle { queue, flows } => format!("TT window q{queue} reserved for flows {flows:?}, wire idle"),
         Activity::BestEffort { queues } => format!("best-effort window (q{queues:?})"),
+        Activity::TtOpenUnused { queues } if NO_FLOWS.load(std::sync::atomic::Ordering::Relaxed) => {
+            format!("TT gates {queues:?} open (add --pkg to see frames)")
+        }
         Activity::TtOpenUnused { queues } => format!("TT gates {queues:?} open, nothing scheduled"),
         Activity::Closed => "all gates closed".into(),
     }
@@ -194,7 +213,11 @@ fn main() -> Result<()> {
     match &cli.cmd {
         Cmd::Show => {
             let twin = build(c)?;
-            println!("cycle {} ns, tick {} ns, TT queues {:?}", twin.cycle_ns(), twin.tick_ns, twin.hw().tt_queues);
+            if twin.has_flows() {
+                println!("cycle {} ns, tick {} ns, TT queues {:?}", twin.cycle_ns(), twin.tick_ns, twin.hw().tt_queues);
+            } else {
+                println!("no package: gate windows and clocks from the switches only (add --pkg for frames and flows)");
+            }
             for s in twin.switches.values() {
                 let ptp = s.ptp.as_ref().map(|p| format!("ptp ofm {} ns, steps {}", p.offset_from_master_ns, p.steps_removed)).unwrap_or_else(|| "ptp ?".into());
                 println!(
@@ -212,6 +235,9 @@ fn main() -> Result<()> {
                         tt.join(" "), p.frames.len(), p.reservations.len()
                     );
                 }
+            }
+            if !twin.has_flows() {
+                return Ok(());
             }
             println!("\nflows (replay, hop delay {} ns, guard {} ns):", c.hop_delay_ns, c.guard_ns);
             let deadline: BTreeMap<i64, Ns> = twin.schedule.active_flows().map(|f| (f.id, f.deadline)).collect();
@@ -246,7 +272,10 @@ fn main() -> Result<()> {
         Cmd::Windows { port, from, duration, queue, limit } => {
             let twin = build(c)?;
             let t0 = parse_user_time(from)?;
-            let span = duration.as_deref().map(parse_duration).transpose()?.unwrap_or(twin.cycle_ns());
+            let span = match duration.as_deref() {
+                Some(d) => parse_duration(d)?,
+                None => twin.port(port)?.1.gcl.cycle_ns, // one cycle of that port
+            };
             let w = twin.windows(port, t0, t0 + span, *queue, *limit)?;
             if c.json {
                 println!("{}", serde_json::to_string_pretty(&w)?);
@@ -270,6 +299,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Frames { port } => {
+            need_pkg(c, "frames")?;
             let twin = build(c)?;
             let (_, p) = twin.port(port)?;
             if c.json {
@@ -304,6 +334,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Observe { port, flow, at, sigma_ns } => {
+            need_pkg(c, "observe")?;
             let Some(st) = &c.state else { bail!("observe needs --state to persist what it learns") };
             let mut twin = build(c)?;
             let t = parse_user_time(at)?;
@@ -323,6 +354,7 @@ fn main() -> Result<()> {
         }
         Cmd::Compare { results, verbose } => {
             let twin = build(c)?;
+            need_pkg(c, "compare")?;
             let pkg = Package::load(c.pkg.as_ref().unwrap())?;
             let Some(bt) = &pkg.basetime else { bail!("package has no basetime.json (deploy it with configure_gcl.py)") };
             let mut recs = Vec::new();

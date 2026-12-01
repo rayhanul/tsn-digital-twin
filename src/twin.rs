@@ -238,6 +238,35 @@ impl NetworkTwin {
         Ok(twin)
     }
 
+    /// A twin with no package: switches from the topology, ports and gate lists discovered by
+    /// `sync`. Gives gate windows, clocks and drift, but no flow/frame predictions.
+    pub fn from_topology(
+        topology: Option<&BTreeMap<String, TopoNode>>,
+        tick_ns: Ns,
+        port_prefix: &str,
+        replay_params: ReplayParams,
+    ) -> Self {
+        let switches = topology
+            .into_iter()
+            .flatten()
+            .filter(|(_, n)| n.kind == "sw")
+            .map(|(name, n)| (name.clone(), SwitchTwin::new(name, Some(n))))
+            .collect();
+        NetworkTwin {
+            schedule: Schedule { cycle_ns: 0, hw: HwParams::default(), flows: vec![] },
+            tick_ns,
+            replay_params,
+            switches,
+            replay: ReplayResult::default(),
+            port_prefix: port_prefix.to_string(),
+        }
+    }
+
+    /// Whether flow information (a package) is loaded, i.e. frames can be predicted.
+    pub fn has_flows(&self) -> bool {
+        self.schedule.cycle_ns > 0 && !self.schedule.flows.is_empty()
+    }
+
     pub fn hw(&self) -> &HwParams {
         &self.schedule.hw
     }
@@ -260,6 +289,9 @@ impl NetworkTwin {
     /// Recompute derived data: planned reservations and the forwarding replay.
     pub fn rebuild(&mut self) {
         let cycle = self.cycle_ns();
+        if !self.has_flows() {
+            return; // no package: nothing to predict
+        }
         let mut res: BTreeMap<String, Vec<Reservation>> = BTreeMap::new();
         for f in self.schedule.active_flows() {
             if f.period <= 0 {
@@ -507,10 +539,11 @@ impl NetworkTwin {
                 (Gcl::new(snap.oper_list.clone(), snap.cycle_ns)?, Some(snap.config_change_time))
             } else {
                 // never configured: placeholder all-open list, gates disabled
-                (Gcl::new(vec![GclEntry { interval_ns: sched_cycle, gate_mask: 0xFF }], sched_cycle)?, None)
+                let c = if sched_cycle > 0 { sched_cycle } else { 1_000_000 };
+                (Gcl::new(vec![GclEntry { interval_ns: c, gate_mask: 0xFF }], c)?, None)
             };
             ev.push(TwinEvent::PortDiscovered { port: name.clone(), entries: gcl.len(), gates_enabled: snap.gate_enabled });
-            if snap.gate_enabled && snap.cycle_ns != sched_cycle {
+            if sched_cycle > 0 && snap.gate_enabled && snap.cycle_ns != sched_cycle {
                 ev.push(TwinEvent::CycleMismatch { port: name.clone(), live_ns: snap.cycle_ns, schedule_ns: sched_cycle });
             }
             s.ports.insert(name.clone(), PortTwin {
@@ -534,7 +567,7 @@ impl NetworkTwin {
             match Gcl::new(snap.oper_list.clone(), snap.cycle_ns) {
                 Ok(g) => {
                     ev.push(TwinEvent::GclChanged { port: p.name.clone(), entries: g.len() });
-                    if snap.cycle_ns != sched_cycle {
+                    if sched_cycle > 0 && snap.cycle_ns != sched_cycle {
                         ev.push(TwinEvent::CycleMismatch { port: p.name.clone(), live_ns: snap.cycle_ns, schedule_ns: sched_cycle });
                     }
                     p.gcl = g;

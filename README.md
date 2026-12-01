@@ -12,14 +12,28 @@ All commands run on the CNC (S2).
 
 ### 1. Setup (paste into every terminal you open)
 
+**Just monitoring** (gate windows, clocks, drift): no schedule needed. The twin reads every
+port's gate list straight from the switches.
+
+```bash
+cd ~/Documents/github/Configure-TSN
+TOPO=network-topology/network-topology-rtas-2027-tree.json
+T="../tsn-digital-twin/target/release/tsn-twin --state /tmp/twin.json"
+```
+
+**Also predicting frames** (which flow's frame is in which window, `frames`, `compare`): add the
+schedule package. The switches don't know the flows, so they come from its `schedule.json`.
+
 ```bash
 cd ~/Documents/github/Configure-TSN
 PKG=GCL_Schedules/rerun-dataset-11-tree-rstp-settled/prob3-heuristic-c9-off/11-heuristic-c9off-matrix
 TOPO=network-topology/network-topology-rtas-2027-tree.json
-T="../tsn-digital-twin/target/release/tsn-twin --pkg $PKG --state /tmp/twin.json --hop-delay-ns 1500"
+T="../tsn-digital-twin/target/release/tsn-twin --pkg $PKG --state $PKG/twin-state.json --hop-delay-ns 1500"
 ```
 
-`PKG` is the schedule, `TOPO` how the testbed is cabled (tree right now). Always type `$T`, not `T`.
+`TOPO` is how the testbed is cabled (tree right now); the twin uses it to find the switches.
+`PKG` is the schedule. With a new schedule or cabling, change only these two lines. Always type
+`$T`, not `T`.
 
 ### 2. Build (once)
 
@@ -73,7 +87,7 @@ Use two terminals, both with the setup block from step 1.
 | B (any time) | `watch -n 0.5 "$T state \| grep -v 'gates disabled'"` | every port's window and frame, refreshed twice a second |
 | B (any time) | `$T windows --port sw08-p2 --queue 7 --duration 2ms` | the next windows of one port |
 
-Terminal A keeps the twin up to date and saves it to `/tmp/twin.json`; every command in
+Terminal A keeps the twin up to date and saves it to the `--state` file; every command in
 terminal B reads that file. Without A running, B's answers are only as fresh as the last sync.
 
 ## Commands
@@ -318,6 +332,8 @@ which is the switch's clock offset earlier on the CNC clock.
 - `T: command not found` or empty output: run the setup block in that terminal and type `$T`.
 - Every route fails its ping: `TOPO` doesn't match how the testbed is cabled.
 - `compare` prints `WARNING: ... clock history`: the twin wasn't syncing during the traffic; use `--twin`.
+- `... needs --pkg`, or `TT gates [Q] open (add --pkg to see frames)`: you're running without a
+  schedule package; add `--pkg` to see flows and frames.
 
 ## Limits
 
