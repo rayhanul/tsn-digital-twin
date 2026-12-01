@@ -130,7 +130,7 @@ $T show                                               # overview of every switch
    --duration 30 --ping --packet-log --twin)
 
 # 7. compare the twin with the real frames, using the twin state recorded during the run
-R=$PKG/results/results-<date>          # the folder printed in step 6
+R=$(ls -td $PKG/results/results-* | head -1); echo $R   # newest results folder (step 6's)
 $T --state $R/twin-state.json compare --results $R -v
 ```
 
@@ -334,7 +334,7 @@ against its deadline (`LOST`/`MISS` flagged).
 ### `compare`: twin vs. real frames
 
 ```
-$ $T compare --results $PKG/results/results-2026-12-01 -v
+$ $T --state $R/twin-state.json compare --results $R -v
 23 flows, 1612458 frames compared, 0 received but not predicted, 0 without NIC timestamp
 
 Latency (NIC launch -> NIC RX) minus the twin's launch -> last-hop transmission start:
