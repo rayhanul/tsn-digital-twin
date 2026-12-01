@@ -380,9 +380,10 @@ fn sync(
                             }
                         }
                     }
+                    // PTP first, so the precise source initializes the clock model
+                    tx.send(Msg::Ptp(name.clone(), probe.ptp_status()?))?;
                     let Some(clock_if) = ifaces.first() else { bail!("no TAS port to read the clock from") };
                     tx.send(Msg::Bracket(name.clone(), probe.clock_samples(clock_if, samples)?))?;
-                    tx.send(Msg::Ptp(name.clone(), probe.ptp_status()?))?;
                     tx.send(Msg::Round(name.clone()))?;
                     round += 1;
                     if let Some(left) = interval.checked_sub(started.elapsed()) {
