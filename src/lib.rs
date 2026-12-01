@@ -17,6 +17,7 @@
 //!   frame is on the wire, and how sure are we".
 
 pub mod clock;
+pub mod compare;
 pub mod gcl;
 pub mod package;
 pub mod probe;

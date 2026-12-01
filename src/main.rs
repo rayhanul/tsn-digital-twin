@@ -111,6 +111,18 @@ enum Cmd {
         /// Only these switches
         #[arg(long, num_args = 1..)]
         only: Vec<String>,
+        /// Also print the window every gated port has open right now, each round
+        #[arg(long)]
+        windows: bool,
+    },
+    /// Compare the twin's predictions with real traffic (run_experiment.py --packet-log results)
+    Compare {
+        /// Results folder holding packets_<node>.rx
+        #[arg(long)]
+        results: PathBuf,
+        /// Also list every flow
+        #[arg(short, long)]
+        verbose: bool,
     },
     /// Feed one observed egress time of a flow's frame to refine a port's phase (needs --state)
     Observe {
@@ -304,10 +316,32 @@ fn main() -> Result<()> {
                 None => bail!("the twin predicts no frame of flow {flow} on {port}"),
             }
         }
-        Cmd::Sync { interval, rounds, samples, gcl_every, cnc_ptp_offset_ns, ptp_sigma_ns, bracket_asym_ns, no_bracket, only } => {
+        Cmd::Sync { interval, rounds, samples, gcl_every, cnc_ptp_offset_ns, ptp_sigma_ns, bracket_asym_ns, no_bracket, only, windows } => {
             let mut twin = build(c)?;
             let interval = Duration::from_nanos(parse_duration(interval)?.max(1) as u64);
-            sync(&mut twin, c, interval, *rounds, *samples, *gcl_every, *cnc_ptp_offset_ns, *ptp_sigma_ns, *bracket_asym_ns, *no_bracket, only)?;
+            sync(&mut twin, c, interval, *rounds, *samples, *gcl_every, *cnc_ptp_offset_ns, *ptp_sigma_ns, *bracket_asym_ns, *no_bracket, only, *windows)?;
+        }
+        Cmd::Compare { results, verbose } => {
+            let twin = build(c)?;
+            let pkg = Package::load(c.pkg.as_ref().unwrap())?;
+            let Some(bt) = &pkg.basetime else { bail!("package has no basetime.json (deploy it with configure_gcl.py)") };
+            let mut recs = Vec::new();
+            for e in std::fs::read_dir(results)? {
+                let path = e?.path();
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with("packets_") && name.ends_with(".rx") {
+                    recs.extend(tsn_twin::compare::read_rx_log(&path)?);
+                }
+            }
+            if recs.is_empty() {
+                bail!("no packets_*.rx in {} (run run_experiment.py with --packet-log)", results.display());
+            }
+            let cmp = tsn_twin::compare::compare(&twin, &pkg.schedule, bt.basetime_ns, &recs);
+            if c.json {
+                println!("{}", serde_json::to_string_pretty(&cmp)?);
+            } else {
+                print_comparison(&cmp, *verbose);
+            }
         }
     }
     Ok(())
@@ -334,6 +368,7 @@ fn sync(
     asym: f64,
     no_bracket: bool,
     only: &[String],
+    show_windows: bool,
 ) -> Result<()> {
     if c.topology.is_none() {
         bail!("sync needs --topology to find the switches");
@@ -444,6 +479,9 @@ fn sync(
         if Instant::now() >= next_print {
             next_print += interval;
             print_sync_table(twin, &last_rtt, &done);
+            if show_windows {
+                print_windows_now(twin);
+            }
             if let Some(st) = &c.state {
                 twin.save_state(st).with_context(|| format!("saving {}", st.display()))?;
             }
@@ -482,5 +520,46 @@ fn print_sync_table(twin: &NetworkTwin, rtt: &BTreeMap<String, Ns>, done: &BTree
             format!("{live}/{}", s.ports.len()),
             if gated < s.ports.len() { format!("  ({} gated)", gated) } else { String::new() }
         );
+    }
+}
+
+/// One line per gated port: the window open right now and what is on the wire.
+fn print_windows_now(twin: &NetworkTwin) {
+    let t = now_tai();
+    println!("  {:<9} {:>5} {:>6} {:>12} {:>12}  activity", "port", "entry", "mask", "opened(us)", "closes(us)");
+    for s in twin.snapshot(t).iter().filter(|s| !matches!(s.activity, Activity::GatesDisabled)) {
+        println!(
+            "  {:<9} {:>5} {:>#6x} {:>12} {:>12}  {}",
+            s.port, s.entry_index, s.gate_mask,
+            us((s.entry_open_ref - t) as f64), format!("+{}", us((s.entry_close_ref - t) as f64)),
+            activity_str(&s.activity, t)
+        );
+    }
+}
+
+fn print_comparison(c: &tsn_twin::compare::Comparison, verbose: bool) {
+    let frames: u64 = c.flows.iter().map(|f| f.residual.n).sum();
+    let unp: u64 = c.flows.iter().map(|f| f.unpredicted).sum();
+    let nots: u64 = c.flows.iter().map(|f| f.no_ts).sum();
+    println!("{} flows, {frames} frames compared, {unp} received but not predicted, {nots} without NIC timestamp\n", c.flows.len());
+    println!("Latency (NIC launch -> NIC RX) minus the twin's launch -> last-hop transmission start:");
+    println!("  mean {:.0} ns, std {:.0} ns, min {:.0}, max {:.0}  (mean = wire/PHY constant)", c.latency_error.mean, c.latency_error.std, c.latency_error.min, c.latency_error.max);
+    println!("Absolute timing, RX timestamp minus the twin's predicted CNC time of last-hop transmission:");
+    println!("  mean {:.0} ns, std {:.0} ns, min {:.0}, max {:.0}", c.residual.mean, c.residual.std, c.residual.min, c.residual.max);
+    println!("  spread of per-flow means: {:.0} ns\n", c.flow_mean_residual_std);
+    let worst = c.flows.iter().filter(|f| f.residual.n > 0).map(|f| (f.residual.mean - c.residual.mean).abs()).fold(0.0, f64::max);
+    println!("Largest per-flow deviation from the common offset: {:.0} ns", worst);
+    if verbose || unp > 0 {
+        println!("\n{:>8} {:<9} {:>7} {:>22} {:>12} {:>16} {:>6}", "flow", "last hop", "frames", "measured min/avg/max us", "predicted us", "resid mean±std ns", "unpred");
+        for f in &c.flows {
+            println!(
+                "{:>8} {:<9} {:>7} {:>22} {:>12} {:>16} {:>6}",
+                f.flow_id, f.last_port, f.residual.n,
+                format!("{:.1}/{:.1}/{:.1}", f.measured.min / 1e3, f.measured.mean / 1e3, f.measured.max / 1e3),
+                format!("{:.2}", f.predicted.mean / 1e3),
+                format!("{:.0}±{:.0}", f.residual.mean, f.residual.std),
+                f.unpredicted
+            );
+        }
     }
 }
