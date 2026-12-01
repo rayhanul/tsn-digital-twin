@@ -63,41 +63,27 @@ R=$(ls -td $PKG/results/results-* | head -1)          # the folder it just wrote
 $T --state $R/twin-state.json compare --results $R -v
 ```
 
-## Read the output
+## Monitoring
 
-### Clock table (`sync`)
+Use two terminals, both with the setup block from step 1.
 
-```
-sw    steps  ptp ofm  offset(ns)  drift ppb   ±ns  bracket(us)  rtt(us)  rej  ports
-sw07      5       95          60       5.37    31        +91.0     1687    0    5/5  (3 gated)
-```
+| Terminal | Command | What you see |
+|---|---|---|
+| A (keep running) | `$T --topology $TOPO sync --interval 1s --windows` | every second: each switch's clock, then the window open on every port |
+| B (any time) | `watch -n 0.5 "$T state \| grep -v 'gates disabled'"` | every port's window and frame, refreshed twice a second |
+| B (any time) | `$T windows --port sw08-p2 --queue 7 --duration 2ms` | the next windows of one port |
 
-- **offset(ns)**: how far the switch clock is ahead of the CNC. Its gates open this much earlier on the CNC clock.
-- **drift ppb**: how fast that offset is changing (ns per second).
-- **±ns**: how sure the twin is.
-- **rej**: rejected clock readings. Should stay 0.
-- Other columns (`steps`, `ptp ofm`, `bracket`, `rtt`) are the raw readings behind the estimate.
+Terminal A keeps the twin up to date and saves it to `/tmp/twin.json`; every command in
+terminal B reads that file. Without A running, B's answers are only as fresh as the last sync.
 
-### Window table (`sync --windows`, `state`)
+## Commands
 
-```
-port      entry   mask   opened(us)   closes(us)  activity
-sw08-p2      17   0x80      -1.500      +10.980   TT frame flow 3 (q7, pcp 7) on wire, -1.500 .. +2.660 us
-sw08-p5       3   0x80    -314.970     +143.590   TT window q7 reserved for flows [46], wire idle
-sw01-p3       7   0xbf     -43.903       +6.017   best-effort window (q[0, 1, 2, 3, 4, 5])
-```
+Every command below starts with `$T` (from the setup block). Add `--json` to any of them for
+machine-readable output. All times are on the CNC clock, with each switch's clock drift already
+applied. The examples are real output from the testbed.
 
-- **entry**: which line of the port's gate list is active.
-- **mask**: which queues' gates are open (see below).
-- **opened / closes**: µs ago that this window opened (negative) and µs until it closes.
-- **activity**: what the link is doing:
-  - `TT frame flow F ... on wire, -a .. +b us`: flow F's frame is being sent now; started *a* µs ago, ends in *b* µs.
-  - `TT window ... reserved for flows [...], wire idle`: a time-triggered window is open for those flows, but nothing is on the wire this instant.
-  - `best-effort window`: normal traffic may use the link.
-  - `TT gates [Q] open, nothing scheduled`: a TT window is open but no flow uses it now.
-  - `gates disabled`: the port has no schedule; everything is always open.
-
-**Masks**: one bit per queue, 1 = open. Queues 6 and 7 are time-triggered (TT), 0–5 best-effort.
+**Masks**, used in several outputs: one bit per queue, 1 = gate open. Queues 6 and 7 are
+time-triggered (TT), 0–5 best-effort.
 
 | mask | open |
 |---|---|
@@ -106,30 +92,213 @@ sw01-p3       7   0xbf     -43.903       +6.017   best-effort window (q[0, 1, 2,
 | `0x80` | q7 only (TT) |
 | `0x7f` | best-effort + q6 |
 | `0xbf` | best-effort + q7 |
+| `0xff` | everything (port has no schedule) |
 
-### Compare (`compare`)
+---
 
-```
-flow last hop  frames  measured min/avg/max us  predicted us  resid mean±std ns
-   1 sw08-p2   150000          66.8/67.0/70.2         66.56            424±94
-   9 sw08-p2    37497          83.5/83.6/83.8         53.44          30182±93
-```
-
-- **resid**: when the frame really arrived minus when the twin said it would leave the last switch.
-- About **430 ns** = correct: that's just the cable and NIC delay (flow 1 is right to ~100 ns).
-- Far from 430 = the twin got that flow wrong (flow 9 is 30 µs late).
-
-On the testbed (2026-12-01) 18 of 23 delivered flows came out correct.
-
-## Other commands
+### `sync`: keep the twin up to date (monitor clocks)
 
 ```bash
-$T show                        # summary of every switch and port
-$T frames --port sw08-p2       # frames a port sends each cycle
-$T state --at now+5ms          # all ports 5 ms from now
+$T --topology $TOPO sync --interval 1s              # clocks only
+$T --topology $TOPO sync --interval 1s --windows    # clocks + open window on every port
 ```
 
-Add `--json` to any command for machine-readable output.
+Runs until Ctrl-C. Every second it reads every switch's clock and gate schedule and prints:
+
+```
+sw    steps  ptp ofm  offset(ns)  drift ppb   ±ns  bracket(us)  rtt(us)  rej  ports
+sw07      5       95          60       5.37    31        +91.0     1687    0    5/5  (3 gated)
+sw08      4       83          30       4.18    31       +163.1     1532    0    5/5  (3 gated)
+```
+
+| Column | Meaning |
+|---|---|
+| `offset(ns)` | how far the switch clock is ahead of the CNC; its gates open this much earlier on the CNC clock |
+| `drift ppb` | how fast that offset changes (ns per second) |
+| `±ns` | how sure the twin is about the offset |
+| `rej` | clock readings thrown out as wrong; should stay 0 |
+| `ports` | ports read from the switch / ports found; `(N gated)` = ports with a schedule running |
+| `steps`, `ptp ofm` | raw PTP reading: hops to the grandmaster, offset from it |
+| `bracket`, `rtt` | a rough second clock check over SSH; a jump of milliseconds means a clock fault |
+
+When something changes it prints an event, for example:
+
+```
+[event] sw01-p1: discovered on switch (not in package), 1 entries, gates disabled
+```
+
+Other events: `OperControlList differs` (the switch runs a different schedule than the package),
+`gates DISABLED` / `ENABLED`, `CLOCK STEP detected` (a switch clock jumped).
+
+With `--windows`, the window table from `state` (below) follows every clock table.
+
+---
+
+### `state`: what every port is doing at one moment
+
+```bash
+$T state                          # all ports, now
+$T state --port sw08-p2           # one port
+$T state --at now+5ms             # 5 ms from now (or a TAI time like 1796146947.114897470)
+```
+
+```
+$ $T state
+t = 1796146947.111113536 TAI (CNC clock)
+sw01-p2   cyc  1847529 phase 713.539us  entry   9 mask 0x7f  opened   -13.379us closes   +36.541us  ±31ns  best-effort window (q[0, 1, 2, 3, 4, 5])
+sw01-p4   cyc  1847496 phase 713.539us  entry  24 mask 0x40  opened   -71.939us closes   +31.421us  ±31ns  TT gates [6] open, nothing scheduled
+sw02-p2   cyc  1847470 phase 713.554us  entry  24 mask 0x80  opened   -46.994us closes    +7.406us  ±31ns  TT gates [7] open, nothing scheduled
+...
+
+$ $T state --port sw08-p2 --at 1796146947.114897470
+t = 1796146947.114897470 TAI (CNC clock)
+sw08-p2   cyc  1846912 phase 497.500us  entry  17 mask 0x80  opened    -1.500us closes   +10.980us  ±31ns  TT frame flow 3 (q7, pcp 7) on wire, -1.500 .. +2.660 us
+```
+
+| Column | Meaning |
+|---|---|
+| `cyc` | gate cycle number since the schedule started |
+| `phase` | how far into the current cycle (here 800 µs long) |
+| `entry` | which line of the port's gate list is active |
+| `mask` | which gates are open (table above) |
+| `opened` / `closes` | µs since this window opened (negative) / until it closes |
+| `±ns` | uncertainty of these times |
+| last column | what the link is doing (below) |
+
+What the link is doing:
+
+| Shown | Meaning |
+|---|---|
+| `TT frame flow F (qQ, pcp P) on wire, -a .. +b us` | flow F's frame is being sent now; started *a* µs ago, ends in *b* µs |
+| `TT window qQ reserved for flows [...], wire idle` | a window for those flows is open, but nothing is on the wire this instant |
+| `best-effort window` | normal traffic may use the link |
+| `TT gates [Q] open, nothing scheduled` | a TT window is open but no flow uses it now |
+| `all gates closed` | nothing may send |
+| `gates disabled (all queues open)` | the port has no schedule |
+
+For example, `sw02-p2` is in a queue-7-only window that opened 46.994 µs ago and closes in
+7.406 µs, with no frame on the wire. The second query asks about one exact moment: sw08-p2's
+queue-7 window opened 1.5 µs before it, and flow 3's frame is on the wire, finishing 2.66 µs later.
+
+---
+
+### `windows`: when a port's gates will open
+
+```bash
+$T windows --port sw08-p2                            # every gate change in the next cycle
+$T windows --port sw08-p2 --queue 7 --duration 2ms   # only queue 7's windows, next 2 ms
+```
+
+```
+sw08-p2 windows from 1796146947.114757584 TAI (CNC clock), times relative to it:
+   cycle entry   mask     open(us)    close(us)    len(us)     ±ns  frames
+ 1846912     -   0x80      138.386      150.866     12.480      31  flow 3 q7 @138.386us, flow 20 q7 @142.546us, flow 17 q7 @146.706us
+ 1846912     -   0x80      163.986      198.546     34.560      31
+```
+
+| Column | Meaning |
+|---|---|
+| `open(us)` / `close(us)` | when the window opens / closes, µs after the time in the header |
+| `len(us)` | how long it stays open |
+| `entry` | gate-list line (`-` when `--queue` joins several lines into one window) |
+| `frames` | frames that will start in this window: `flow 3 q7 @138.386us` = flow 3 starts at 138.386 µs |
+
+An empty `frames` column means the window opens but no scheduled frame uses it.
+
+---
+
+### `frames`: what a port sends every cycle
+
+```bash
+$T frames --port sw08-p2
+```
+
+```
+sw08-p2: 21 frames per 800000 ns cycle
+        start       wire           flow  queue  hop  vs planned window (psi)
+     66.560us  + 4.160us  flow        1  q6  pcp 6    4  inside (+0.000 us)
+     70.720us  + 3.360us  flow        2  q6  pcp 6    5  EARLY -12.480 us
+```
+
+| Column | Meaning |
+|---|---|
+| `start` | when in the cycle the frame starts going out |
+| `wire` | how long it takes to send |
+| `hop` | which switch along the flow's route this port is (1 = first) |
+| last column | compared with the scheduler's plan: `inside` = in the planned window, `EARLY` = the gate was already open so it left before the planned time, `LATE` = it had to wait for a later window |
+
+---
+
+### `show`: summary of everything
+
+```bash
+$T show
+```
+
+```
+sw01 (no ip) clock offset 3 ns ±31, drift -2.41 ppb, ptp ofm 50 ns, steps 8
+  sw01-p1   sw0p1    1 entries  disabled anchor unknown  TT windows q6:1 q7:1  frames/cycle 0  reservations 0
+  sw01-p2   sw0p2   11 entries  live    anchor 1796145469.087200000  TT windows q6:5 q7:5  frames/cycle 12  reservations 12
+...
+flows (replay, hop delay 1500 ns, guard 2400 ns):
+  flow        1: 16/16 delivered, worst 66.560 us (deadline 200.000 us)
+```
+
+- **Per switch**: clock offset, drift and latest PTP reading.
+- **Per port**: number of gate-list lines; where the list came from (`live` = read from the
+  switch, `package` = from the files, `disabled` = no schedule); `anchor` = when the schedule
+  started on the switch; windows per cycle for queues 6 and 7; frames sent per cycle.
+- **Per flow**: the simulation's result: frames delivered and worst latency vs. the deadline
+  (`MISS` or `LOST` is flagged).
+
+---
+
+### `compare`: check the twin against real traffic
+
+```bash
+(cd Spawning-Flows && python3 run_experiment.py --pkg ../$PKG --topology ../$TOPO \
+   --duration 30 --packet-log --twin)
+R=$(ls -td $PKG/results/results-* | head -1)
+$T --state $R/twin-state.json compare --results $R -v
+```
+
+```
+23 flows, 1612469 frames compared, 0 received but not predicted, 0 without NIC timestamp
+...
+flow last hop  frames  measured min/avg/max us  predicted us  resid mean±std ns  unpred
+   1 sw08-p2   150000          66.8/67.0/70.3         66.56            424±94       0
+   9 sw08-p2    37497          83.5/83.6/83.8         53.44          30182±93       0
+```
+
+| Column | Meaning |
+|---|---|
+| `last hop` | the switch port that delivers the flow to its receiver |
+| `frames` | frames received |
+| `measured` | real latency (sent → received) |
+| `predicted` | the twin's latency to the last switch |
+| `resid` | when each frame really arrived minus when the twin said it would leave the last switch |
+| `unpred` | frames the twin didn't expect |
+
+How to judge it: **`resid` about 430 ns means the twin is right**; that 430 ns is just the
+cable and NIC delay. Flow 1 (`424±94`) is right to ~100 ns. Flow 9 (`30182`) arrives 30 µs later
+than the twin says, so the twin has it in the wrong window. On 2026-12-01, 18 of 23 flows were right.
+
+---
+
+### `observe`: correct a port from one measured frame
+
+```bash
+$T observe --port sw08-p2 --flow 3 --at 1796146947.114897470
+```
+
+```
+sw08-p2: residual 1452 ns, phase bias now 1452 ns ±100
+```
+
+Tells the twin that flow 3's frame really left sw08-p2 at that time (needs `--state`). Here the
+time given was 1.452 µs after the twin's prediction (`residual`), so the twin shifts that port's
+timing by that much (`phase bias`, ±100 ns uncertainty) and saves it. Repeated observations are
+averaged. Only use it with real measured times: a wrong one shifts the port's predictions.
 
 ## How it works
 
