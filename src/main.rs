@@ -94,8 +94,8 @@ enum Cmd {
         /// Clock brackets per round (min-RTT one is used)
         #[arg(long, default_value_t = 8)]
         samples: usize,
-        /// Re-read gate config every N rounds (detects schedule changes)
-        #[arg(long, default_value_t = 10)]
+        /// Re-read gate config every N rounds (1 = catch staged schedules and switchovers within a round)
+        #[arg(long, default_value_t = 1)]
         gcl_every: u64,
         /// CNC's own offset from the PTP grandmaster, ns (0: CNC assumed at GM time)
         #[arg(long, default_value_t = 0.0)]
@@ -115,6 +115,16 @@ enum Cmd {
         /// Also print the window every gated port has open right now, each round
         #[arg(long)]
         windows: bool,
+    },
+    /// Runtime reconfiguration: staged (loaded, not yet running) schedules and past switchovers,
+    /// grouped into waves (one deploy = one wave)
+    Reconfig {
+        /// Switchovers further apart than this start a new wave (a deploy takes < 1 s here)
+        #[arg(long, default_value = "5s")]
+        gap: String,
+        /// Show only the last N waves
+        #[arg(long, default_value_t = 5)]
+        last: usize,
     },
     /// Compare the twin's predictions with real traffic (run_experiment.py --packet-log results)
     Compare {
@@ -234,6 +244,9 @@ fn main() -> Result<()> {
                         p.anchor_local.map(fmt_sec_nsec).unwrap_or_else(|| "unknown".into()),
                         tt.join(" "), p.frames.len(), p.reservations.len()
                     );
+                    if let Some(st) = &p.staged {
+                        println!("      STAGED: {} entries, cycle {} ns, not yet running", st.entries.len(), st.cycle_ns);
+                    }
                 }
             }
             if !twin.has_flows() {
@@ -351,6 +364,10 @@ fn main() -> Result<()> {
             let mut twin = build(c)?;
             let interval = Duration::from_nanos(parse_duration(interval)?.max(1) as u64);
             sync(&mut twin, c, interval, *rounds, *samples, *gcl_every, *cnc_ptp_offset_ns, *ptp_sigma_ns, *bracket_asym_ns, *no_bracket, only, *windows)?;
+        }
+        Cmd::Reconfig { gap, last } => {
+            let twin = build(c)?;
+            reconfig(&twin, parse_duration(gap)?, *last, c.json)?;
         }
         Cmd::Compare { results, verbose } => {
             let twin = build(c)?;
@@ -597,4 +614,63 @@ fn print_comparison(c: &tsn_twin::compare::Comparison, verbose: bool) {
             );
         }
     }
+}
+
+fn reconfig(twin: &NetworkTwin, gap: Ns, last: usize, json: bool) -> Result<()> {
+    let now = now_tai();
+    let staged: Vec<_> = twin.ports().filter_map(|(_, p)| p.staged.as_ref().map(|st| (p.name.clone(), st))).collect();
+    let mut all: Vec<(Ns, String, usize, Ns)> = twin
+        .ports()
+        .flat_map(|(_, p)| p.switchovers.iter().map(move |so| (so.at_ref, p.name.clone(), so.entries, so.cycle_ns)))
+        .collect();
+    all.sort();
+    let mut waves: Vec<Vec<(Ns, String, usize, Ns)>> = Vec::new();
+    for x in all {
+        match waves.last_mut() {
+            Some(w) if x.0 - w.last().unwrap().0 <= gap => w.push(x),
+            _ => waves.push(vec![x]),
+        }
+    }
+    let skip = waves.len().saturating_sub(last);
+    if json {
+        let w: Vec<_> = waves[skip..]
+            .iter()
+            .map(|w| serde_json::json!({
+                "first_ref": w[0].0, "last_ref": w.last().unwrap().0,
+                "spread_ns": w.last().unwrap().0 - w[0].0,
+                "ports": w.iter().map(|(t, p, n, c)| serde_json::json!({"port": p, "at_ref": t, "entries": n, "cycle_ns": c})).collect::<Vec<_>>(),
+            }))
+            .collect();
+        let st: Vec<_> = staged.iter().map(|(p, st)| serde_json::json!({"port": p, "staged": st})).collect();
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"staged": st, "waves": w}))?);
+        return Ok(());
+    }
+    if staged.is_empty() {
+        println!("Staged schedules: none (every port runs the schedule loaded on it)");
+    } else {
+        println!("Staged schedules (loaded, not yet running): {} port(s)", staged.len());
+        for (p, st) in &staged {
+            let when = match st.switch_at_ref {
+                Some(t) => format!("switches at {} (CNC), in {:.3} s", fmt_sec_nsec(t), (t - now) as f64 / 1e9),
+                None => "switches when activated (tsntool st configure)".into(),
+            };
+            println!("  {p:<9} {:>3} entries, cycle {} ns, seen {:.0} s ago, {when}", st.entries.len(), st.cycle_ns, (now - st.seen_ref) as f64 / 1e9);
+        }
+    }
+    if waves.is_empty() {
+        println!("\nSwitchovers: none seen yet (run `sync` while the schedule is changed)");
+        return Ok(());
+    }
+    println!("\nSwitchovers ({} wave(s), showing the last {}):", waves.len(), waves.len() - skip);
+    for (i, w) in waves.iter().enumerate().skip(skip) {
+        let (t0, t1) = (w[0].0, w.last().unwrap().0);
+        println!(
+            "\nwave {}: {} port(s) switched, first {} last {} (CNC): mixed old/new schedule for {:.3} ms",
+            i + 1, w.len(), fmt_sec_nsec(t0), fmt_sec_nsec(t1), (t1 - t0) as f64 / 1e6
+        );
+        for (t, p, n, cyc) in w {
+            println!("  +{:>10.3} ms  {p:<9} {n:>3} entries, cycle {cyc} ns", (t - t0) as f64 / 1e6);
+        }
+    }
+    Ok(())
 }

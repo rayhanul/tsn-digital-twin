@@ -105,6 +105,7 @@ fn live_gcl_change_is_picked_up() {
         config_change_time: new_anchor,
         tick_ns: Some(320),
         oper_list: parse_cfg("sgs 30720 0x3F\nsgs 5120 0x80\nsgs 60160 0x3F").unwrap(),
+        ..Default::default()
     };
     let ev = t.apply_port_snapshot("sw01", &snap).unwrap();
     assert!(ev.len() >= 2, "{ev:?}");
@@ -155,6 +156,7 @@ fn sync_discovers_ports_not_in_package() {
         config_change_time: ANCHOR,
         tick_ns: Some(320),
         oper_list: parse_cfg("sgs 48000 0x3F\nsgs 48000 0x80").unwrap(),
+        ..Default::default()
     };
     let ev = t.apply_port_snapshot("sw01", &snap).unwrap();
     assert!(format!("{}", ev[0]).contains("sw01-p5: discovered"), "{ev:?}");
@@ -182,6 +184,7 @@ fn twin_without_package_from_switches() {
         iface: "sw0p4".into(), gate_enabled: true, config_pending: false, cycle_ns: CYCLE,
         config_change_time: ANCHOR, tick_ns: Some(320),
         oper_list: parse_cfg("sgs 48000 0x3F\nsgs 48000 0x80").unwrap(),
+        ..Default::default()
     };
     t.apply_port_snapshot("sw01", &snap).unwrap();
     let off = PortSnapshot { iface: "sw0p2".into(), gate_enabled: false, cycle_ns: 0, config_change_time: 0, oper_list: vec![], ..snap };
@@ -192,4 +195,55 @@ fn twin_without_package_from_switches() {
     let w = t.windows("sw01-p4", ANCHOR, ANCHOR + CYCLE, Some(7), 10).unwrap();
     assert_eq!((w[0].open_ref - ANCHOR, w[0].close_ref - ANCHOR), (48_000, 96_000));
     assert!(matches!(t.port_state("sw01-p2", ANCHOR).unwrap().activity, Activity::GatesDisabled));
+}
+
+#[test]
+fn staged_schedule_then_switchover() {
+    use tsn_twin::twin::TwinEvent;
+    let mut t = twin();
+    let running = parse_cfg("sgs 10240 0x3F\nsgs 5120 0x80\nsgs 80640 0x3F").unwrap();
+    let next = parse_cfg("sgs 20480 0x3F\nsgs 5120 0x80\nsgs 70400 0x3F").unwrap();
+    let base = PortSnapshot {
+        iface: "sw0p4".into(), gate_enabled: true, cycle_ns: CYCLE, config_change_time: ANCHOR,
+        oper_list: running.clone(), admin_list: running.clone(), admin_cycle_ns: CYCLE,
+        config_change_error: Some(3), ..Default::default()
+    };
+    t.apply_port_snapshot("sw01", &base).unwrap(); // now read live
+    // 1. a new list is loaded (wrcl) but not activated: staged, no known switch time
+    let staged = PortSnapshot { admin_list: next.clone(), ..base.clone() };
+    let ev = t.apply_port_snapshot("sw01", &staged).unwrap();
+    assert!(matches!(ev.as_slice(), [TwinEvent::Staged { switch_at_ref: None, entries: 3, .. }]), "{ev:?}");
+    assert!(t.port("sw01-p4").unwrap().1.staged.is_some());
+    assert!(t.apply_port_snapshot("sw01", &staged).unwrap().is_empty()); // reported once
+    // 2. activated: running list and ConfigChangeTime change, base time rejected once
+    let new_cct = ANCHOR + 5_000 * CYCLE;
+    let after = PortSnapshot { oper_list: next.clone(), config_change_time: new_cct, config_change_error: Some(4), ..staged.clone() };
+    let ev = t.apply_port_snapshot("sw01", &after).unwrap();
+    assert!(ev.iter().any(|e| matches!(e, TwinEvent::Switchover { at_ref, .. } if *at_ref == new_cct)), "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, TwinEvent::BaseTimeRejected { times: 1, .. })), "{ev:?}");
+    let (_, p) = t.port("sw01-p4").unwrap();
+    assert!(p.staged.is_none());
+    assert_eq!(p.switchovers.len(), 1);
+    assert_eq!(p.frames[0].start_phase, 20_480); // predictions follow the new schedule
+}
+
+#[test]
+fn pending_base_time_gives_switch_time() {
+    use tsn_twin::twin::TwinEvent;
+    let mut t = twin();
+    let running = parse_cfg("sgs 10240 0x3F\nsgs 5120 0x80\nsgs 80640 0x3F").unwrap();
+    let base = PortSnapshot {
+        iface: "sw0p4".into(), gate_enabled: true, cycle_ns: CYCLE, config_change_time: ANCHOR,
+        oper_list: running.clone(), admin_list: running.clone(), ..Default::default()
+    };
+    t.apply_port_snapshot("sw01", &base).unwrap();
+    // a standards-compliant switch holding the change for a future base time
+    let at = tsn_twin::time::now_tai() + 60_000_000_000;
+    let pending = PortSnapshot {
+        config_pending: true, admin_base_time: at,
+        admin_list: parse_cfg("sgs 96000 0x3F").unwrap(), admin_cycle_ns: CYCLE, ..base
+    };
+    let ev = t.apply_port_snapshot("sw01", &pending).unwrap();
+    // sw01's clock is assumed synced, so the CNC switch time equals the base time
+    assert!(matches!(ev.as_slice(), [TwinEvent::Staged { switch_at_ref: Some(x), .. }] if *x == at), "{ev:?}");
 }

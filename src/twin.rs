@@ -42,6 +42,36 @@ pub struct Reservation {
     pub len: Ns,
 }
 
+/// A schedule loaded on a port (AdminControlList) that differs from the one running.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Staged {
+    pub entries: Vec<GclEntry>,
+    pub cycle_ns: Ns,
+    /// Requested switch time on the switch clock, if the switch reports one.
+    pub base_time_local: Option<Ns>,
+    /// When it will become the running schedule, on the CNC clock: known only if the switch
+    /// holds it pending for a base time. These switches don't: it runs as soon as
+    /// `tsntool st configure` is called, at the next cycle boundary.
+    pub switch_at_ref: Option<Ns>,
+    /// CNC time the twin first saw it.
+    pub seen_ref: Ns,
+}
+
+/// A port changing its running schedule.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Switchover {
+    /// When the new schedule took effect (`ConfigChangeTime`), switch clock and CNC clock.
+    pub at_local: Ns,
+    pub at_ref: Ns,
+    pub entries: usize,
+    pub cycle_ns: Ns,
+    /// CNC time the twin noticed it.
+    pub detected_ref: Ns,
+}
+
+/// Switchovers kept per port.
+pub const MAX_SWITCHOVERS: usize = 200;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortTwin {
     pub name: String,
@@ -55,6 +85,14 @@ pub struct PortTwin {
     /// Learned per-port phase bias (ns) and its variance, from traffic observations.
     pub bias_ns: f64,
     pub bias_var: f64,
+    /// Loaded but not yet running schedule, if any.
+    #[serde(default)]
+    pub staged: Option<Staged>,
+    /// Past schedule changes, oldest first.
+    #[serde(default)]
+    pub switchovers: Vec<Switchover>,
+    #[serde(default)]
+    pub config_change_error: Option<u64>,
     /// Predicted transmissions in the steady-state cycle (derived; rebuilt on load).
     #[serde(skip)]
     pub frames: Vec<FrameTx>,
@@ -138,6 +176,10 @@ pub enum TwinEvent {
     GatesEnabledChanged { port: String, enabled: bool },
     PtpUnlocked { switch: String },
     PortDiscovered { port: String, entries: usize, gates_enabled: bool },
+    Staged { port: String, entries: usize, cycle_ns: Ns, switch_at_ref: Option<Ns> },
+    StagedCleared { port: String },
+    Switchover { port: String, at_ref: Ns, entries: usize, cycle_ns: Ns },
+    BaseTimeRejected { port: String, times: u64 },
 }
 
 impl std::fmt::Display for TwinEvent {
@@ -152,6 +194,23 @@ impl std::fmt::Display for TwinEvent {
             CycleMismatch { port, live_ns, schedule_ns } => write!(f, "{port}: live cycle {live_ns} ns != schedule cycle {schedule_ns} ns"),
             GatesEnabledChanged { port, enabled } => write!(f, "{port}: gates {}", if *enabled { "ENABLED" } else { "DISABLED" }),
             PtpUnlocked { switch } => write!(f, "{switch}: PTP not locked (steps-removed 0 / no master)"),
+            Staged { port, entries, cycle_ns, switch_at_ref } => write!(
+                f,
+                "{port}: new schedule STAGED ({entries} entries, cycle {cycle_ns} ns), {}",
+                match switch_at_ref {
+                    Some(t) => format!("switches at {} (CNC), in {:.3} s", fmt_sec_nsec(*t), (*t - crate::time::now_tai()) as f64 / 1e9),
+                    None => "switches when it is activated (tsntool st configure)".into(),
+                }
+            ),
+            StagedCleared { port } => write!(f, "{port}: staged schedule withdrawn"),
+            Switchover { port, at_ref, entries, cycle_ns } => write!(
+                f,
+                "{port}: SWITCHED to a new schedule at {} (CNC), {entries} entries, cycle {cycle_ns} ns",
+                fmt_sec_nsec(*at_ref)
+            ),
+            BaseTimeRejected { port, times } => {
+                write!(f, "{port}: switch rejected the requested base time ({times}x), applied at the next cycle instead")
+            }
             PortDiscovered { port, entries, gates_enabled } => write!(f, "{port}: discovered on switch (not in package), {entries} entries, gates {}", if *gates_enabled { "enabled" } else { "disabled" }),
         }
     }
@@ -215,6 +274,9 @@ impl NetworkTwin {
                     gate_enabled: true,
                     bias_ns: 0.0,
                     bias_var: 0.0,
+                    staged: None,
+                    switchovers: vec![],
+                    config_change_error: None,
                     frames: vec![],
                     reservations: vec![],
                 },
@@ -555,13 +617,17 @@ impl NetworkTwin {
                 gate_enabled: snap.gate_enabled,
                 bias_ns: 0.0,
                 bias_var: 0.0,
+                staged: None,
+                switchovers: vec![],
+                config_change_error: None,
                 frames: vec![],
                 reservations: vec![],
             });
-            self.rebuild();
-            return Ok(ev);
+            dirty = true;
         }
+        let clock = s.clock.clone();
         let p = s.ports.values_mut().find(|p| p.iface == snap.iface).unwrap();
+        let was_live = p.source == GclSource::Live;
         let configured = snap.cycle_ns > 0 && !snap.oper_list.is_empty();
         if configured && (snap.oper_list != p.gcl.entries || snap.cycle_ns != p.gcl.cycle_ns) {
             match Gcl::new(snap.oper_list.clone(), snap.cycle_ns) {
@@ -580,8 +646,61 @@ impl NetworkTwin {
             p.source = GclSource::Live;
         }
         if snap.config_change_time > 0 && p.anchor_local != Some(snap.config_change_time) {
-            ev.push(TwinEvent::AnchorChanged { port: p.name.clone(), old: p.anchor_local, new: snap.config_change_time });
+            if was_live && p.anchor_local.is_some() {
+                // the running schedule was (re)activated: a switchover
+                let so = Switchover {
+                    at_local: snap.config_change_time,
+                    at_ref: clock.ref_from_local(snap.config_change_time),
+                    entries: snap.oper_list.len(),
+                    cycle_ns: snap.cycle_ns,
+                    detected_ref: crate::time::now_tai(),
+                };
+                ev.push(TwinEvent::Switchover { port: p.name.clone(), at_ref: so.at_ref, entries: so.entries, cycle_ns: so.cycle_ns });
+                p.switchovers.push(so);
+                if p.switchovers.len() > MAX_SWITCHOVERS {
+                    p.switchovers.remove(0);
+                }
+            } else {
+                ev.push(TwinEvent::AnchorChanged { port: p.name.clone(), old: p.anchor_local, new: snap.config_change_time });
+            }
             p.anchor_local = Some(snap.config_change_time);
+        }
+
+        // a loaded (Admin) schedule that isn't the running one: a switchover is coming
+        let admin_cycle = if snap.admin_cycle_ns > 0 { snap.admin_cycle_ns } else { snap.cycle_ns };
+        let differs = !snap.admin_list.is_empty() && (snap.admin_list != snap.oper_list || admin_cycle != snap.cycle_ns);
+        if differs || snap.config_pending {
+            let base = (snap.admin_base_time > 0).then_some(snap.admin_base_time);
+            let switch_at_ref = match base {
+                Some(b) if snap.config_pending => {
+                    // 802.1Qbv: a base time in the past moves to the next cycle of the new grid
+                    let now_local = clock.local_from_ref(crate::time::now_tai());
+                    let at = if b >= now_local || admin_cycle <= 0 {
+                        b
+                    } else {
+                        b + (now_local - b + admin_cycle - 1) / admin_cycle * admin_cycle
+                    };
+                    Some(clock.ref_from_local(at))
+                }
+                _ => None,
+            };
+            let new = p.staged.as_ref().map(|st| st.entries != snap.admin_list || st.cycle_ns != admin_cycle).unwrap_or(true);
+            if new {
+                ev.push(TwinEvent::Staged { port: p.name.clone(), entries: snap.admin_list.len(), cycle_ns: admin_cycle, switch_at_ref });
+            }
+            let seen_ref = p.staged.as_ref().filter(|_| !new).map(|st| st.seen_ref).unwrap_or_else(crate::time::now_tai);
+            p.staged = Some(Staged { entries: snap.admin_list.clone(), cycle_ns: admin_cycle, base_time_local: base, switch_at_ref, seen_ref });
+        } else if p.staged.take().is_some() && !ev.iter().any(|e| matches!(e, TwinEvent::Switchover { .. })) {
+            ev.push(TwinEvent::StagedCleared { port: p.name.clone() });
+        }
+
+        if let Some(ce) = snap.config_change_error {
+            if let Some(old) = p.config_change_error {
+                if ce > old {
+                    ev.push(TwinEvent::BaseTimeRejected { port: p.name.clone(), times: ce - old });
+                }
+            }
+            p.config_change_error = Some(ce);
         }
         if p.gate_enabled != snap.gate_enabled {
             p.gate_enabled = snap.gate_enabled;
@@ -659,6 +778,9 @@ impl NetworkTwin {
                     p.gate_enabled = sp.gate_enabled;
                     p.bias_ns = sp.bias_ns;
                     p.bias_var = sp.bias_var;
+                    p.staged = sp.staged;
+                    p.switchovers = sp.switchovers;
+                    p.config_change_error = sp.config_change_error;
                 }
             }
         }

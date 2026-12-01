@@ -22,7 +22,7 @@ use crate::gcl::{parse_cfg, GclEntry};
 use crate::time::{now_tai, parse_cycle_fraction, parse_sec_nsec, Ns};
 
 /// What a switch reports about one TAS port.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PortSnapshot {
     pub iface: String,
     pub gate_enabled: bool,
@@ -32,6 +32,18 @@ pub struct PortSnapshot {
     pub config_change_time: Ns,
     pub tick_ns: Option<Ns>,
     pub oper_list: Vec<GclEntry>,
+    /// The schedule loaded with `tsntool st wrcl` (AdminControlList) and its cycle/base time.
+    /// It becomes the running one when `configure` activates it.
+    #[serde(default)]
+    pub admin_list: Vec<GclEntry>,
+    #[serde(default)]
+    pub admin_cycle_ns: Ns,
+    /// Requested switch time, switch-local TAI ns (0 = none; these switches always report 0).
+    #[serde(default)]
+    pub admin_base_time: Ns,
+    /// Times the switch rejected a requested base time and applied the change at once.
+    #[serde(default)]
+    pub config_change_error: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,10 +196,19 @@ impl SwitchProbe for SshProbe {
             bail!("bad iface {iface:?}");
         }
         let mut cmd = String::new();
-        for (k, f) in [("GE", "GateEnabled"), ("CP", "ConfigPending"), ("CT", "OperCycleTime"), ("CCT", "ConfigChangeTime"), ("TG", "TickGranularity")] {
+        for (k, f) in [
+            ("GE", "GateEnabled"),
+            ("CP", "ConfigPending"),
+            ("CT", "OperCycleTime"),
+            ("CCT", "ConfigChangeTime"),
+            ("TG", "TickGranularity"),
+            ("ACT", "AdminCycleTime"),
+            ("ABT", "AdminBaseTime"),
+            ("CE", "ConfigChangeError"),
+        ] {
             cmd += &format!("echo \"{k} $(cat {} 2>/dev/null)\"; ", st_path(iface, f));
         }
-        cmd += &format!("tsntool st rdocl {iface} 2>/dev/null");
+        cmd += &format!("echo '== OCL'; tsntool st rdocl {iface} 2>/dev/null; echo '== ACL'; tsntool st rdacl {iface} 2>/dev/null");
         let lines = self.exec(&cmd)?;
         parse_port_snapshot(iface, &lines)
     }
@@ -229,11 +250,17 @@ pub fn parse_deptp(lines: &[String], t_ref: Ns) -> Result<PtpStatus> {
 
 pub fn parse_port_snapshot(iface: &str, lines: &[String]) -> Result<PortSnapshot> {
     let mut kv = std::collections::HashMap::new();
-    let mut sgs = String::new();
+    let (mut sgs, mut asgs) = (String::new(), String::new());
+    let mut in_admin = false;
     for l in lines {
-        if l.trim_start().starts_with("sgs") {
-            sgs.push_str(l);
-            sgs.push('\n');
+        if l.trim() == "== OCL" {
+            in_admin = false;
+        } else if l.trim() == "== ACL" {
+            in_admin = true;
+        } else if l.trim_start().starts_with("sgs") {
+            let buf = if in_admin { &mut asgs } else { &mut sgs };
+            buf.push_str(l);
+            buf.push('\n');
         } else if let Some((k, v)) = l.split_once(' ') {
             kv.insert(k.to_string(), v.trim().to_string());
         }
@@ -256,6 +283,10 @@ pub fn parse_port_snapshot(iface: &str, lines: &[String]) -> Result<PortSnapshot
         // sysfs reports TickGranularity in 1/10 ns
         tick_ns: kv.get("TG").and_then(|v| v.parse::<i64>().ok()).map(|t| t / 10),
         oper_list: parse_cfg(&sgs)?,
+        admin_list: parse_cfg(&asgs)?,
+        admin_cycle_ns: kv.get("ACT").and_then(|v| parse_cycle_fraction(v).ok()).unwrap_or(0),
+        admin_base_time: kv.get("ABT").and_then(|v| parse_sec_nsec(v).ok()).unwrap_or(0),
+        config_change_error: kv.get("CE").and_then(|v| v.parse().ok()),
     })
 }
 
@@ -292,6 +323,19 @@ mod tests {
     fn iface_list() {
         let l = s(&["sw0p10", "sw0p2", "sw0ep", "sw0p1", "eth0", "sw0p*"]);
         assert_eq!(parse_iface_list(&l, "sw0"), vec!["sw0p1", "sw0p2", "sw0p10"]);
+    }
+
+    #[test]
+    fn snapshot_with_staged_list() {
+        let l = s(&["GE 1", "CP 0", "CT 1/1250", "CCT 1795108195.822399751", "TG 3200", "ACT 1/1000", "ABT 0.000000000", "CE 7",
+                    "== OCL", "sgs  16640  0x7F", "sgs  783360  0x40", "== ACL", "sgs  500000  0x3F", "sgs  500000  0x80"]);
+        let p = parse_port_snapshot("sw0p4", &l).unwrap();
+        assert_eq!(p.oper_list.len(), 2);
+        assert_eq!(p.oper_list[0].interval_ns, 16_640);
+        assert_eq!(p.admin_list[1].gate_mask, 0x80);
+        assert_eq!(p.admin_cycle_ns, 1_000_000);
+        assert_eq!(p.admin_base_time, 0);
+        assert_eq!(p.config_change_error, Some(7));
     }
 
     #[test]

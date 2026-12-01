@@ -299,6 +299,57 @@ than the twin says, so the twin has it in the wrong window. On 2026-12-01, 18 of
 
 ---
 
+### `reconfig`: watch a schedule change (runtime reconfiguration)
+
+Keep `sync` running (terminal A) while you change a schedule, e.g. with `configure_gcl.py`. Then:
+
+```bash
+$T reconfig              # staged schedules + the last 5 switchover waves
+$T reconfig --last 1     # only the most recent change
+```
+
+```
+Staged schedules: none (every port runs the schedule loaded on it)
+
+Switchovers (2 wave(s), showing the last 2):
+
+wave 2: 17 port(s) switched, first 1796152114.148000022 last 1796152114.744800034 (CNC): mixed old/new schedule for 596.800 ms
+  +     0.000 ms  sw01-p2    11 entries, cycle 800000 ns
+  +    68.000 ms  sw01-p4    27 entries, cycle 800000 ns
+  +    98.400 ms  sw02-p2    27 entries, cycle 800000 ns
+  ...
+```
+
+A schedule change happens in two steps on the switch, and the twin sees both:
+
+1. **Staged**: the new gate list is loaded (`tsntool st wrcl`) but the old one still runs. The twin
+   shows the port as `STAGED` within a second. A switch that holds the change for a future base
+   time also gets the exact CNC switch time; these switches don't (below), so it says
+   `switches when it is activated`.
+2. **Switched**: the new list starts running (`tsntool st configure`). The twin records the exact
+   CNC time (from the switch's `ConfigChangeTime`) and from then on predicts with the new list.
+
+`sync` prints both as they happen:
+
+```
+[event] sw01-p5: new schedule STAGED (28 entries, cycle 800000 ns), switches when it is activated (tsntool st configure)
+[event] sw01-p5: SWITCHED to a new schedule at 1796152093.981600079 (CNC), 28 entries, cycle 800000 ns
+[event] sw01-p5: switch rejected the requested base time (1x), applied at the next cycle instead
+```
+
+`reconfig` groups switchovers less than 5 s apart (`--gap`) into **waves**, one per deploy, and
+shows how long the network ran a **mix of old and new schedules**: from the first port switching to
+the last. Above, a full deploy took 596.8 ms, port by port. Frames crossing switches in that window
+can meet old and new gate lists.
+
+**What these switches do** (measured 2026-12-01): they never hold a schedule for a future start time.
+Any base time passed to `tsntool st configure` (0.3 s to 28 h ahead) is rejected as "in the past",
+`ConfigChangeError` goes up, and the port switches at the next cycle boundary of its current gate
+grid, right when `configure` runs. So a deploy can't make all ports switch at the same instant; the
+mixed-schedule window is however long the deploy loop takes.
+
+---
+
 ### `observe`: correct a port from one measured frame
 
 ```bash
