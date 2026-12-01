@@ -297,8 +297,8 @@ flow last hop  frames  measured min/avg/max us  predicted us  resid mean±std ns
 How to judge it: a correctly predicted flow has a `resid` equal to the cable and NIC delay (a
 few hundred ns, about 430 ns on this testbed) with a small spread; the spread is the twin's timing
 error. A `resid` tens of µs away from that means the twin has the flow in the wrong window. In the
-output above, flow 1 (`424±94`) is right to ~100 ns, and flow 9 (`30182`) is predicted one window
-too early.
+output above, flow 1 (`424±94`) is right to ~100 ns, and flow 9 (`30182`) arrives 30 µs later
+than predicted.
 
 ---
 
