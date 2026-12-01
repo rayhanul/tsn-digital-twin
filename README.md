@@ -2,7 +2,7 @@
 
 A digital twin of the testbed's TSN switches, run on the CNC.
 
-For every switch port it tells you, at any moment: **which gate window is open, when it opened,
+For every switch port, at any moment, it tells **which gate window is open, when it opened,
 when it closes, and which frame is on the wire**. It keeps each switch's clock drift up to date
 from the live switches, so these times are accurate to about ±30 ns.
 
@@ -10,7 +10,7 @@ from the live switches, so these times are accurate to about ±30 ns.
 
 All commands run on the CNC (S2).
 
-### 1. Setup (paste into every terminal you open)
+### 1. Setup (paste into every new terminal)
 
 **Just monitoring** (gate windows, clocks, drift): no schedule needed. The twin reads every
 port's gate list straight from the switches.
@@ -81,7 +81,7 @@ $T --state $R/twin-state.json compare --results $R -v
 
 Use two terminals, both with the setup block from step 1.
 
-| Terminal | Command | What you see |
+| Terminal | Command | Shows |
 |---|---|---|
 | A (keep running) | `$T --topology $TOPO sync --interval 1s --windows` | every second: each switch's clock, then the window open on every port |
 | B (any time) | `watch -n 0.5 "$T state \| grep -v 'gates disabled'"` | every port's window and frame, refreshed twice a second |
@@ -301,7 +301,7 @@ than the twin says, so the twin has it in the wrong window. On 2026-12-01, 18 of
 
 ### `reconfig`: watch a schedule change (runtime reconfiguration)
 
-Keep `sync` running (terminal A) while you change a schedule, e.g. with `configure_gcl.py`. Then:
+Keep `sync` running (terminal A) while a schedule changes, e.g. with `configure_gcl.py`. Then:
 
 ```bash
 $T reconfig              # staged schedules + the last 5 switchover waves
@@ -371,7 +371,7 @@ averaged. Only use it with real measured times: a wrong one shifts the port's pr
   starting from the package's files.
 - **Clock**: every second, `sync` reads each switch's PTP offset and feeds a Kalman filter that
   tracks the switch's clock offset and drift against the CNC. It saves the offset history, so
-  past moments use what was measured then. `--twin` makes sure that history covers your traffic.
+  past moments use what was measured then. `--twin` makes sure that history covers the traffic run.
 - **Frames**: the flows are simulated through the gate lists (store-and-forward, 1500 ns per
   hop) to predict which frame goes out in each window.
 
@@ -383,7 +383,7 @@ which is the switch's clock offset earlier on the CNC clock.
 - `T: command not found` or empty output: run the setup block in that terminal and type `$T`.
 - Every route fails its ping: `TOPO` doesn't match how the testbed is cabled.
 - `compare` prints `WARNING: ... clock history`: the twin wasn't syncing during the traffic; use `--twin`.
-- `... needs --pkg`, or `TT gates [Q] open (add --pkg to see frames)`: you're running without a
+- `... needs --pkg`, or `TT gates [Q] open (add --pkg to see frames)`: the twin is running without a
   schedule package; add `--pkg` to see flows and frames.
 
 ## Limits
