@@ -390,4 +390,5 @@ which is the switch's clock offset earlier on the CNC clock.
 
 - The CNC's own offset from the PTP grandmaster is taken as 0 (`--cnc-ptp-offset-ns` to set it).
 - Only scheduled TT frames are predicted; best-effort traffic is shown as open windows.
-- Flows 9, 17 and 42 of the test package are still predicted in the wrong window.
+- The forwarding model doesn't capture every switch behaviour, so some flows can be predicted
+  in the wrong window; `compare` shows which.
