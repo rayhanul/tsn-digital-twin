@@ -31,8 +31,9 @@ TOPO=network-topology/network-topology-rtas-2027-tree.json
 T="../tsn-digital-twin/target/release/tsn-twin --pkg $PKG --state $PKG/twin-state.json --hop-delay-ns 1500"
 ```
 
-`TOPO` is how the testbed is cabled (tree right now); the twin uses it to find the switches.
-`PKG` is the schedule. With a new schedule or cabling, change only these two lines. Always type
+The paths are examples. `TOPO` is the topology file that matches the cabling; the twin uses it
+to find the switches. `PKG` is the schedule package. With a new schedule or cabling, change only
+these two lines. Always type
 `$T`, not `T`.
 
 ### 2. Build (once)
@@ -293,9 +294,11 @@ flow last hop  frames  measured min/avg/max us  predicted us  resid mean±std ns
 | `resid` | when each frame really arrived minus when the twin said it would leave the last switch |
 | `unpred` | frames the twin didn't expect |
 
-How to judge it: **`resid` about 430 ns means the twin is right**; that 430 ns is just the
-cable and NIC delay. Flow 1 (`424±94`) is right to ~100 ns. Flow 9 (`30182`) arrives 30 µs later
-than the twin says, so the twin has it in the wrong window. On 2026-12-01, 18 of 23 flows were right.
+How to judge it: a correctly predicted flow has a `resid` equal to the cable and NIC delay (a
+few hundred ns, about 430 ns on this testbed) with a small spread; the spread is the twin's timing
+error. A `resid` tens of µs away from that means the twin has the flow in the wrong window. In the
+output above, flow 1 (`424±94`) is right to ~100 ns, and flow 9 (`30182`) is predicted one window
+too early.
 
 ---
 
