@@ -97,7 +97,16 @@ pub struct ClockModel {
     pub last_residual_bracket: Option<f64>,
     pub last_residual_traffic: Option<f64>,
     pub last_update: Option<Ns>,
+    /// (CNC time, filtered offset ns) after every accepted observation, oldest first, so a
+    /// past instant is evaluated with the offset learned at that time, not by extrapolation.
+    #[serde(default)]
+    history: Vec<(Ns, f64)>,
 }
+
+/// Keep at most this many history points per switch (about 28 h at one update per second).
+pub const MAX_HISTORY: usize = 100_000;
+/// Interpolate history only between points at most this far apart.
+const MAX_HISTORY_GAP_NS: Ns = 30_000_000_000;
 
 impl Default for ClockModel {
     fn default() -> Self {
@@ -122,6 +131,7 @@ impl ClockModel {
             last_residual_bracket: None,
             last_residual_traffic: None,
             last_update: None,
+            history: Vec::new(),
         }
     }
 
@@ -165,9 +175,43 @@ impl ClockModel {
         (theta, self.omega, n)
     }
 
-    /// Predicted offset `switch - cnc` at CNC time `t`, ns.
+    /// Offset `switch - cnc` at CNC time `t`, ns: interpolated from the learned history when
+    /// `t` lies inside it, otherwise the model's prediction.
     pub fn offset_at(&self, t: Ns) -> f64 {
+        if let Some(v) = self.history_at(t) {
+            return v;
+        }
         self.theta + self.omega * self.drift_dt(t)
+    }
+
+    fn history_at(&self, t: Ns) -> Option<f64> {
+        let h = &self.history;
+        let (first, last) = (h.first()?, h.last()?);
+        if t < first.0 || t >= last.0 {
+            return None; // at or after the last update the live model is the best estimate
+        }
+        let i = h.partition_point(|x| x.0 <= t); // h[i-1].0 <= t < h[i].0
+        let (a, b) = (h[i - 1], h[i]);
+        if b.0 - a.0 > MAX_HISTORY_GAP_NS {
+            return None;
+        }
+        Some(a.1 + (b.1 - a.1) * (t - a.0) as f64 / (b.0 - a.0) as f64)
+    }
+
+    /// Learned (CNC time, offset) points.
+    pub fn history(&self) -> &[(Ns, f64)] {
+        &self.history
+    }
+
+    fn record(&mut self) {
+        if self.history.last().is_some_and(|l| l.0 >= self.t0) {
+            return; // observations must arrive in time order to be recorded
+        }
+        self.history.push((self.t0, self.theta));
+        if self.history.len() > MAX_HISTORY {
+            let extra = self.history.len() - MAX_HISTORY;
+            self.history.drain(..extra);
+        }
     }
 
     /// CNC time of the last accepted observation (the model is best near it).
@@ -221,6 +265,7 @@ impl ClockModel {
             self.init_from(obs);
             self.n_accepted += 1;
             self.set_residual(obs.source, 0.0);
+            self.record();
             return UpdateOutcome::Initialized;
         }
         let (theta, omega, p) = self.propagated(obs.t_ref);
@@ -235,6 +280,7 @@ impl ClockModel {
             if self.consecutive_rejects >= self.params.max_rejects {
                 self.n_reinit += 1;
                 self.init_from(obs);
+                self.record();
                 return UpdateOutcome::Reinitialized;
             }
             return UpdateOutcome::Rejected;
@@ -253,6 +299,7 @@ impl ClockModel {
         self.consecutive_rejects = 0;
         self.n_accepted += 1;
         self.last_update = Some(obs.t_ref);
+        self.record();
         UpdateOutcome::Accepted
     }
 
@@ -288,6 +335,20 @@ mod tests {
 
     fn obs(t_s: f64, off: f64, sigma: f64) -> ClockObservation {
         ClockObservation { t_ref: (t_s * 1e9) as Ns, offset_ns: off, sigma_ns: sigma, source: ObsSource::Ptp }
+    }
+
+    #[test]
+    fn past_times_use_learned_history() {
+        let mut m = ClockModel::default();
+        // offset sits at 0 for 100 s, then PTP pulls it to 2000 ns over the next 100 s
+        for i in 0..200 {
+            let off = if i < 100 { 0.0 } else { 20.0 * (i - 100) as f64 };
+            m.update(&obs(i as f64, off, 5.0));
+        }
+        assert_eq!(m.history().len(), 200);
+        // at t = 50 s the model's current drift would say ~-2000 ns; history knows it was ~0
+        assert!(m.offset_at(50_000_000_000).abs() < 30.0, "{}", m.offset_at(50_000_000_000));
+        assert!((m.offset_at(150_000_000_000) - 1000.0).abs() < 60.0);
     }
 
     #[test]

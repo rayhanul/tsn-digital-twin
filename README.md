@@ -14,6 +14,24 @@ with a 1σ uncertainty.
 - **Frames:** a store-and-forward replay of the flows through the gate lists (port of
   `check_schedule.py`, identical results) predicts which frame each port sends in each window.
 
+### How the clock model is learned
+
+While `sync` runs, every second and for every switch it:
+
+1. reads the switch's PTP offset from the grandmaster (`deptp_tool`, ~50 ns precise) and folds it
+   into that switch's Kalman filter as a measurement of *switch clock − CNC clock*;
+2. reads the switch clock over SSH (±0.7 ms) as an independent check: a reading far outside
+   the filter's prediction is rejected, five in a row mean the clock really jumped and the filter
+   restarts from the new value;
+3. records the filtered offset in the switch's **clock history** (up to ~28 h at 1 s), saved in
+   the `--state` file.
+
+The filter's state is the current offset and drift (ppb) with their uncertainty. A query about
+a past instant inside the history uses the offset learned at that time; a query about now or the
+near future uses the filter, extrapolating drift at most 10 s. The twin can't know a clock at a
+time it wasn't syncing, so keep `sync` running during any traffic you want to compare
+(`run_experiment.py --twin` does this).
+
 Entry `i` of cycle `k` opens at switch time `ConfigChangeTime + k*cycle + start(i)`, which is
 `theta(t)` earlier on the CNC clock, where `theta` is the switch's tracked offset.
 
@@ -105,12 +123,15 @@ $T show                                               # overview of every switch
 ### Terminal 1 again: traffic and comparison (Terminal 2 still running)
 
 ```bash
-# 6. 30 s of traffic with per-frame logs; prints "Results: .../results/results-<date>"
+# 6. 30 s of traffic with per-frame logs; --twin also runs the twin's sync during the traffic and
+#    saves its state (with the clock history) as twin-state.json in the results folder.
+#    Prints "Results: .../results/results-<date>"
 (cd Spawning-Flows && python3 run_experiment.py --pkg ../$PKG --topology ../$TOPO \
-   --duration 30 --ping --packet-log)
+   --duration 30 --ping --packet-log --twin)
 
-# 7. compare the twin with the real frames (use the folder printed in step 6)
-$T compare --results $PKG/results/results-<date> -v
+# 7. compare the twin with the real frames, using the twin state recorded during the run
+R=$PKG/results/results-<date>          # the folder printed in step 6
+$T --state $R/twin-state.json compare --results $R -v
 ```
 
 In `compare`, a well-predicted flow shows a residual of about `430±100` ns: the constant cable/PHY
@@ -347,9 +368,10 @@ the last switch starting the frame and the receiver timestamping it. Flows 1, 5 
 18 µs later than predicted (the twin puts them in the wrong window), and flow 42's ±26 µs means it
 alternates between windows. The pooled numbers at the top mix all flows; read the per-flow rows.
 
-Run `sync --state` *during* the traffic run: the clock models are only exact near the data they
-were learned from. `compare` prints `WARNING: ... clock model learned N s away from the traffic`
-otherwise. Drift is extrapolated at most 10 s from the last clock update.
+`compare` needs the switches' clock history over the traffic run, so pass the `twin-state.json`
+that `run_experiment.py --twin` saves (or any `--state` file `sync` wrote during the run). It
+prints `WARNING: <switch>: clock history covers ...` when the history doesn't cover the run.
+A second run (results-2026-12-01_2) gave the same per-flow residuals to within ~30 ns.
 
 ## Limits
 

@@ -140,13 +140,15 @@ pub fn compare(twin: &NetworkTwin, schedule: &Schedule, basetime_ns: Ns, recs: &
     let mut warnings = Vec::new();
     if let (Some(t0), Some(t1)) = (recs.iter().map(|r| r.launch).min(), recs.iter().map(|r| r.launch).max()) {
         for (name, s) in &twin.switches {
-            match s.clock.last_update() {
-                None => warnings.push(format!("{name}: no live clock data (assumed synced)")),
-                Some(u) if u < t0 - 60_000_000_000 || u > t1 + 60_000_000_000 => warnings.push(format!(
-                    "{name}: clock model learned {:.0} s away from the traffic; run `sync` with --state during the traffic run",
-                    (if u < t0 { t0 - u } else { u - t1 }) as f64 / 1e9
+            let h = s.clock.history();
+            match (h.first(), h.last()) {
+                (Some(a), Some(b)) if a.0 <= t0 && b.0 >= t1 => {}
+                (Some(a), Some(b)) => warnings.push(format!(
+                    "{name}: clock history covers {:.0}..{:.0} s relative to the traffic start, not the whole run; \
+                     keep `sync --state` running during traffic (run_experiment.py --twin)",
+                    (a.0 - t0) as f64 / 1e9, (b.0 - t0) as f64 / 1e9
                 )),
-                _ => {}
+                _ => warnings.push(format!("{name}: no clock history (never synced live)")),
             }
         }
     }
