@@ -195,7 +195,7 @@ fn main() -> Result<()> {
                     println!(
                         "  {:<9} {:<6} {:>3} entries  {:<7} anchor {}  TT windows {}  frames/cycle {}  reservations {}",
                         p.name, p.iface, p.gcl.len(),
-                        match p.source { GclSource::Package => "package", GclSource::Live => "live" },
+                        if !p.gate_enabled { "disabled" } else { match p.source { GclSource::Package => "package", GclSource::Live => "live" } },
                         p.anchor_local.map(fmt_sec_nsec).unwrap_or_else(|| "unknown".into()),
                         tt.join(" "), p.frames.len(), p.reservations.len()
                     );
@@ -349,7 +349,9 @@ fn sync(
             continue;
         }
         let (name, user, ip) = (s.name.clone(), s.user.clone(), s.ip.clone());
-        let ifaces: Vec<String> = s.ports.values().map(|p| p.iface.clone()).collect();
+        // start from the package's ports; every gate-config round rediscovers all TAS ports
+        let mut ifaces: Vec<String> = s.ports.values().map(|p| p.iface.clone()).collect();
+        let prefix = c.port_prefix.clone();
         let tx = tx.clone();
         active.push(name.clone());
         std::thread::spawn(move || {
@@ -366,6 +368,11 @@ fn sync(
                 let res: Result<()> = (|| loop {
                     let started = Instant::now();
                     if round % gcl_every.max(1) == 0 {
+                        match probe.list_tas_ifaces(&prefix) {
+                            Ok(found) if !found.is_empty() => ifaces = found,
+                            Ok(_) => tx.send(Msg::Error(name.clone(), format!("no {prefix}p* port with ieee8021ST found")))?,
+                            Err(e) => tx.send(Msg::Error(name.clone(), format!("port discovery: {e:#}")))?,
+                        }
                         for i in &ifaces {
                             match probe.port_snapshot(i) {
                                 Ok(s) => tx.send(Msg::Port(name.clone(), s))?,
@@ -373,7 +380,8 @@ fn sync(
                             }
                         }
                     }
-                    tx.send(Msg::Bracket(name.clone(), probe.clock_samples(&ifaces[0], samples)?))?;
+                    let Some(clock_if) = ifaces.first() else { bail!("no TAS port to read the clock from") };
+                    tx.send(Msg::Bracket(name.clone(), probe.clock_samples(clock_if, samples)?))?;
                     tx.send(Msg::Ptp(name.clone(), probe.ptp_status()?))?;
                     tx.send(Msg::Round(name.clone()))?;
                     round += 1;

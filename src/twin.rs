@@ -137,6 +137,7 @@ pub enum TwinEvent {
     CycleMismatch { port: String, live_ns: Ns, schedule_ns: Ns },
     GatesEnabledChanged { port: String, enabled: bool },
     PtpUnlocked { switch: String },
+    PortDiscovered { port: String, entries: usize, gates_enabled: bool },
 }
 
 impl std::fmt::Display for TwinEvent {
@@ -151,6 +152,21 @@ impl std::fmt::Display for TwinEvent {
             CycleMismatch { port, live_ns, schedule_ns } => write!(f, "{port}: live cycle {live_ns} ns != schedule cycle {schedule_ns} ns"),
             GatesEnabledChanged { port, enabled } => write!(f, "{port}: gates {}", if *enabled { "ENABLED" } else { "DISABLED" }),
             PtpUnlocked { switch } => write!(f, "{switch}: PTP not locked (steps-removed 0 / no master)"),
+            PortDiscovered { port, entries, gates_enabled } => write!(f, "{port}: discovered on switch (not in package), {entries} entries, gates {}", if *gates_enabled { "enabled" } else { "disabled" }),
+        }
+    }
+}
+
+impl SwitchTwin {
+    fn new(name: &str, node: Option<&TopoNode>) -> Self {
+        SwitchTwin {
+            name: name.to_string(),
+            ip: node.map(|n| n.ip.clone()).unwrap_or_default(),
+            user: node.map(|n| n.username.clone()).filter(|u| !u.is_empty()).unwrap_or_else(|| "root".into()),
+            clock: ClockModel::assumed_synced(ASSUMED_SYNC_SIGMA_NS),
+            ports: BTreeMap::new(),
+            ptp: None,
+            last_probe: None,
         }
     }
 }
@@ -161,6 +177,8 @@ pub struct NetworkTwin {
     pub replay_params: ReplayParams,
     pub switches: BTreeMap<String, SwitchTwin>,
     pub replay: ReplayResult,
+    /// Switch port device prefix (`sw0` -> `sw0p4`).
+    pub port_prefix: String,
 }
 
 /// Default prior on a switch clock before any live data: README measured ±115 ns to the GM.
@@ -185,18 +203,7 @@ impl NetworkTwin {
             let anchor = pkg.basetime.as_ref().map(|b| {
                 b.basetime_ns + b.port_offsets_ns.get(&format!("{sw}/{iface}")).copied().unwrap_or(0)
             });
-            let st = switches.entry(sw.to_string()).or_insert_with(|| {
-                let node = topology.and_then(|t| t.get(sw));
-                SwitchTwin {
-                    name: sw.to_string(),
-                    ip: node.map(|n| n.ip.clone()).unwrap_or_default(),
-                    user: node.map(|n| n.username.clone()).filter(|u| !u.is_empty()).unwrap_or_else(|| "root".into()),
-                    clock: ClockModel::assumed_synced(ASSUMED_SYNC_SIGMA_NS),
-                    ports: BTreeMap::new(),
-                    ptp: None,
-                    last_probe: None,
-                }
-            });
+            let st = switches.entry(sw.to_string()).or_insert_with(|| SwitchTwin::new(sw, topology.and_then(|t| t.get(sw))));
             st.ports.insert(
                 port.clone(),
                 PortTwin {
@@ -213,12 +220,19 @@ impl NetworkTwin {
                 },
             );
         }
+        // switches in the topology that the package doesn't gate: their ports are discovered live
+        for (name, node) in topology.into_iter().flatten() {
+            if node.kind == "sw" {
+                switches.entry(name.clone()).or_insert_with(|| SwitchTwin::new(name, Some(node)));
+            }
+        }
         let mut twin = NetworkTwin {
             schedule: pkg.schedule.clone(),
             tick_ns,
             replay_params,
             switches,
             replay: ReplayResult::default(),
+            port_prefix: port_prefix.to_string(),
         };
         twin.rebuild();
         Ok(twin)
@@ -290,6 +304,23 @@ impl NetworkTwin {
     /// The state of `port` at CNC time `t_ref`.
     pub fn port_state(&self, port: &str, t_ref: Ns) -> Result<PortState> {
         let (s, p) = self.port(port)?;
+        if !p.gate_enabled {
+            // no gate schedule in force: every queue is open all the time
+            return Ok(PortState {
+                port: port.to_string(),
+                t_ref,
+                t_local: s.clock.local_from_ref(t_ref),
+                cycle_index: 0,
+                phase_ns: 0,
+                entry_index: 0,
+                gate_mask: 0xFF,
+                open_queues: open_queues(0xFF),
+                entry_open_ref: t_ref,
+                entry_close_ref: t_ref,
+                activity: Activity::GatesDisabled,
+                sigma_ns: self.sigma(s, p, t_ref),
+            });
+        }
         let anchor = p.anchor_local.ok_or_else(|| anyhow!("{port}: gate grid anchor unknown (no basetime.json and not synced live)"))?;
         let cycle = p.gcl.cycle_ns;
         let t_local = s.clock.local_from_ref(t_ref);
@@ -363,6 +394,9 @@ impl NetworkTwin {
     /// returns that queue's merged open windows instead of raw GCL entries.
     pub fn windows(&self, port: &str, from_ref: Ns, to_ref: Ns, queue: Option<u8>, limit: usize) -> Result<Vec<WindowInstance>> {
         let (s, p) = self.port(port)?;
+        if !p.gate_enabled {
+            bail!("{port}: gates are disabled on the switch (every queue always open), no windows");
+        }
         let anchor = p.anchor_local.ok_or_else(|| anyhow!("{port}: gate grid anchor unknown"))?;
         let cycle = p.gcl.cycle_ns;
         let bias = p.bias_ns.round() as Ns;
@@ -461,12 +495,40 @@ impl NetworkTwin {
     /// when the gate list changed.
     pub fn apply_port_snapshot(&mut self, switch: &str, snap: &PortSnapshot) -> Result<Vec<TwinEvent>> {
         let sched_cycle = self.cycle_ns();
+        let prefix = self.port_prefix.clone();
         let s = self.switches.get_mut(switch).ok_or_else(|| anyhow!("no switch {switch}"))?;
-        let Some(p) = s.ports.values_mut().find(|p| p.iface == snap.iface) else {
-            bail!("{switch}: no twin port for iface {}", snap.iface);
-        };
         let mut ev = Vec::new();
         let mut dirty = false;
+        if !s.ports.values().any(|p| p.iface == snap.iface) {
+            // a port the package doesn't gate: add it from what the switch reports
+            let pnum = snap.iface.strip_prefix(prefix.as_str()).filter(|p| p.starts_with('p')).ok_or_else(|| anyhow!("{switch}: iface {} lacks prefix {prefix}", snap.iface))?;
+            let name = format!("{switch}-{pnum}");
+            let (gcl, anchor) = if snap.cycle_ns > 0 && !snap.oper_list.is_empty() {
+                (Gcl::new(snap.oper_list.clone(), snap.cycle_ns)?, Some(snap.config_change_time))
+            } else {
+                // never configured: placeholder all-open list, gates disabled
+                (Gcl::new(vec![GclEntry { interval_ns: sched_cycle, gate_mask: 0xFF }], sched_cycle)?, None)
+            };
+            ev.push(TwinEvent::PortDiscovered { port: name.clone(), entries: gcl.len(), gates_enabled: snap.gate_enabled });
+            if snap.gate_enabled && snap.cycle_ns != sched_cycle {
+                ev.push(TwinEvent::CycleMismatch { port: name.clone(), live_ns: snap.cycle_ns, schedule_ns: sched_cycle });
+            }
+            s.ports.insert(name.clone(), PortTwin {
+                name,
+                iface: snap.iface.clone(),
+                gcl,
+                source: GclSource::Live,
+                anchor_local: anchor,
+                gate_enabled: snap.gate_enabled,
+                bias_ns: 0.0,
+                bias_var: 0.0,
+                frames: vec![],
+                reservations: vec![],
+            });
+            self.rebuild();
+            return Ok(ev);
+        }
+        let p = s.ports.values_mut().find(|p| p.iface == snap.iface).unwrap();
         let configured = snap.cycle_ns > 0 && !snap.oper_list.is_empty();
         if configured && (snap.oper_list != p.gcl.entries || snap.cycle_ns != p.gcl.cycle_ns) {
             match Gcl::new(snap.oper_list.clone(), snap.cycle_ns) {
@@ -545,12 +607,19 @@ impl NetworkTwin {
         let st: TwinState = serde_json::from_slice(&std::fs::read(path).with_context(|| format!("reading {}", path.display()))?)
             .with_context(|| format!("parsing {}", path.display()))?;
         for (name, saved) in st.switches {
-            let Some(s) = self.switches.get_mut(&name) else { continue };
+            let Some(s) = self.switches.get_mut(&name) else {
+                self.switches.insert(name, saved);
+                continue;
+            };
             s.clock = saved.clock;
             s.ptp = saved.ptp;
             s.last_probe = saved.last_probe;
             for (pname, sp) in saved.ports {
-                if let Some(p) = s.ports.get_mut(&pname) {
+                let Some(p) = s.ports.get_mut(&pname) else {
+                    s.ports.insert(pname, sp); // discovered live by `sync`
+                    continue;
+                };
+                {
                     p.gcl = sp.gcl;
                     p.source = sp.source;
                     p.anchor_local = sp.anchor_local;

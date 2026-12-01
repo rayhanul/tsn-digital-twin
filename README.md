@@ -8,6 +8,7 @@ with a 1σ uncertainty.
 
 - **Gate lists:** taken from the package (tick-rounded like `configure_gcl.py`), then replaced
   live by what each switch actually runs (`tsntool st rdocl`, `ConfigChangeTime`, `GateEnabled`).
+  `sync` discovers every TAS port on every topology switch, including ports the package doesn't gate.
 - **Clock drift:** a Kalman filter per switch tracks offset and drift vs. the CNC's `CLOCK_TAI`,
   fed by `deptp_tool` offset-from-master (~50 ns) and an SSH clock read that catches gross faults.
 - **Frames:** a store-and-forward replay of the flows through the gate lists (port of

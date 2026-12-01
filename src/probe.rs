@@ -58,6 +58,8 @@ pub trait SwitchProbe: Send {
     fn clock_samples(&mut self, iface: &str, n: usize) -> Result<Vec<(Ns, Ns, Ns)>>;
     fn ptp_status(&mut self) -> Result<PtpStatus>;
     fn port_snapshot(&mut self, iface: &str) -> Result<PortSnapshot>;
+    /// Every port named `<prefix>p<n>` that has 802.1Qbv support (`ieee8021ST`), sorted.
+    fn list_tas_ifaces(&mut self, prefix: &str) -> Result<Vec<String>>;
 }
 
 pub struct SshProbe {
@@ -142,6 +144,16 @@ fn st_path(iface: &str, f: &str) -> String {
 }
 
 impl SwitchProbe for SshProbe {
+    fn list_tas_ifaces(&mut self, prefix: &str) -> Result<Vec<String>> {
+        if !prefix.chars().all(|c| c.is_ascii_alphanumeric()) {
+            bail!("bad port prefix {prefix:?}");
+        }
+        let lines = self.exec(&format!(
+            "for d in /sys/class/net/{prefix}p*; do [ -d \"$d/ieee8021ST\" ] && echo \"${{d##*/}}\"; done; true"
+        ))?;
+        Ok(parse_iface_list(&lines, prefix))
+    }
+
     fn clock_samples(&mut self, iface: &str, n: usize) -> Result<Vec<(Ns, Ns, Ns)>> {
         if !iface.chars().all(|c| c.is_ascii_alphanumeric()) {
             bail!("bad iface {iface:?}");
@@ -179,6 +191,17 @@ impl SwitchProbe for SshProbe {
         let lines = self.exec(&cmd)?;
         parse_port_snapshot(iface, &lines)
     }
+}
+
+/// Keep `<prefix>p<n>` names, sorted by port number.
+pub fn parse_iface_list(lines: &[String], prefix: &str) -> Vec<String> {
+    let mut v: Vec<(u32, String)> = lines
+        .iter()
+        .map(|l| l.trim())
+        .filter_map(|l| Some((l.strip_prefix(prefix)?.strip_prefix('p')?.parse().ok()?, l.to_string())))
+        .collect();
+    v.sort();
+    v.into_iter().map(|(_, n)| n).collect()
 }
 
 pub fn parse_deptp(lines: &[String], t_ref: Ns) -> Result<PtpStatus> {
@@ -263,6 +286,12 @@ mod tests {
         assert_eq!(p.tick_ns, Some(320));
         assert_eq!(p.config_change_time, 1_795_108_195_822_399_751);
         assert_eq!(p.oper_list.len(), 2);
+    }
+
+    #[test]
+    fn iface_list() {
+        let l = s(&["sw0p10", "sw0p2", "sw0ep", "sw0p1", "eth0", "sw0p*"]);
+        assert_eq!(parse_iface_list(&l, "sw0"), vec!["sw0p1", "sw0p2", "sw0p10"]);
     }
 
     #[test]

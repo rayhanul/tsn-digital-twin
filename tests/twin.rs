@@ -142,3 +142,29 @@ fn state_roundtrip() {
     assert!((t2.switches["sw02"].clock.offset_at(ANCHOR) - 777.0).abs() < 1e-6);
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn sync_discovers_ports_not_in_package() {
+    let mut t = twin();
+    // a configured port the package doesn't know
+    let snap = PortSnapshot {
+        iface: "sw0p5".into(),
+        gate_enabled: true,
+        config_pending: false,
+        cycle_ns: CYCLE,
+        config_change_time: ANCHOR,
+        tick_ns: Some(320),
+        oper_list: parse_cfg("sgs 48000 0x3F\nsgs 48000 0x80").unwrap(),
+    };
+    let ev = t.apply_port_snapshot("sw01", &snap).unwrap();
+    assert!(format!("{}", ev[0]).contains("sw01-p5: discovered"), "{ev:?}");
+    let st = t.port_state("sw01-p5", ANCHOR + 50_000).unwrap();
+    assert_eq!(st.gate_mask, 0x80);
+    // an unconfigured one: reported as gates disabled, no windows
+    let snap = PortSnapshot { iface: "sw0p2".into(), gate_enabled: false, cycle_ns: 0, config_change_time: 0, oper_list: vec![], ..snap };
+    t.apply_port_snapshot("sw01", &snap).unwrap();
+    assert!(matches!(t.port_state("sw01-p2", ANCHOR).unwrap().activity, Activity::GatesDisabled));
+    assert!(t.windows("sw01-p2", ANCHOR, ANCHOR + CYCLE, None, 10).is_err());
+    // repeating a snapshot is quiet
+    assert!(t.apply_port_snapshot("sw01", &snap).unwrap().is_empty());
+}
