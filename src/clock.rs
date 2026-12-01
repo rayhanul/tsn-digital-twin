@@ -54,11 +54,20 @@ pub struct ClockModelParams {
     pub gate_sigmas: f64,
     /// Re-initialize after this many consecutive rejections.
     pub max_rejects: u32,
+    /// The drift term is applied over at most this many seconds from the last update. PTP keeps
+    /// the offset bounded, so a drift estimate is only valid short term: extrapolating it for
+    /// minutes (e.g. to a time long before or after the data) would invent microseconds.
+    #[serde(default = "d_horizon")]
+    pub max_extrapolation_s: f64,
+}
+
+fn d_horizon() -> f64 {
+    10.0
 }
 
 impl Default for ClockModelParams {
     fn default() -> Self {
-        ClockModelParams { q_offset: 100.0, q_drift: 1.0, drift_prior_ppb: 100.0, gate_sigmas: 6.0, max_rejects: 5 }
+        ClockModelParams { q_offset: 100.0, q_drift: 1.0, drift_prior_ppb: 100.0, gate_sigmas: 6.0, max_rejects: 5, max_extrapolation_s: d_horizon() }
     }
 }
 
@@ -133,9 +142,14 @@ impl ClockModel {
     }
 
     /// State and covariance propagated to `t` without modifying the model.
+    fn drift_dt(&self, t: Ns) -> f64 {
+        let h = self.params.max_extrapolation_s;
+        ((t - self.t0) as f64 * 1e-9).clamp(-h, h)
+    }
+
     fn propagated(&self, t: Ns) -> (f64, f64, [[f64; 2]; 2]) {
         let dt = (t - self.t0) as f64 * 1e-9;
-        let theta = self.theta + self.omega * dt;
+        let theta = self.theta + self.omega * self.drift_dt(t);
         let p = &self.p;
         // F = [[1, dt], [0, 1]]
         let mut n = [
@@ -153,7 +167,12 @@ impl ClockModel {
 
     /// Predicted offset `switch - cnc` at CNC time `t`, ns.
     pub fn offset_at(&self, t: Ns) -> f64 {
-        self.theta + self.omega * (t - self.t0) as f64 * 1e-9
+        self.theta + self.omega * self.drift_dt(t)
+    }
+
+    /// CNC time of the last accepted observation (the model is best near it).
+    pub fn last_update(&self) -> Option<Ns> {
+        self.last_update
     }
 
     /// 1σ uncertainty of [`offset_at`](Self::offset_at), ns.
@@ -269,6 +288,19 @@ mod tests {
 
     fn obs(t_s: f64, off: f64, sigma: f64) -> ClockObservation {
         ClockObservation { t_ref: (t_s * 1e9) as Ns, offset_ns: off, sigma_ns: sigma, source: ObsSource::Ptp }
+    }
+
+    #[test]
+    fn drift_extrapolation_is_capped() {
+        let mut m = ClockModel::default();
+        for i in 0..100 {
+            m.update(&obs(i as f64, 40.0 * i as f64, 10.0));
+        }
+        let t99 = 99_000_000_000;
+        // 10 s ahead: drift applies; 15 min ahead: it stops at the 10 s horizon
+        assert!((m.offset_at(t99 + 10_000_000_000) - m.offset_at(t99) - 400.0).abs() < 20.0);
+        assert!((m.offset_at(t99 + 900_000_000_000) - m.offset_at(t99) - 400.0).abs() < 20.0);
+        assert!((m.offset_at(t99 - 900_000_000_000) - m.offset_at(t99) + 400.0).abs() < 20.0);
     }
 
     #[test]

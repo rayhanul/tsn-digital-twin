@@ -541,6 +541,9 @@ fn print_comparison(c: &tsn_twin::compare::Comparison, verbose: bool) {
     let frames: u64 = c.flows.iter().map(|f| f.residual.n).sum();
     let unp: u64 = c.flows.iter().map(|f| f.unpredicted).sum();
     let nots: u64 = c.flows.iter().map(|f| f.no_ts).sum();
+    for w in &c.warnings {
+        println!("WARNING: {w}");
+    }
     println!("{} flows, {frames} frames compared, {unp} received but not predicted, {nots} without NIC timestamp\n", c.flows.len());
     println!("Latency (NIC launch -> NIC RX) minus the twin's launch -> last-hop transmission start:");
     println!("  mean {:.0} ns, std {:.0} ns, min {:.0}, max {:.0}  (mean = wire/PHY constant)", c.latency_error.mean, c.latency_error.std, c.latency_error.min, c.latency_error.max);

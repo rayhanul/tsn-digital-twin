@@ -97,6 +97,8 @@ pub struct Comparison {
     pub flow_mean_residual_std: f64,
     /// Measured - predicted latency, pooled.
     pub latency_error: Stats,
+    /// Reasons the absolute-timing comparison may be off.
+    pub warnings: Vec<String>,
 }
 
 /// Each received frame's (port, predicted absolute CNC time) and launch->last-hop delay.
@@ -134,6 +136,20 @@ pub fn compare(twin: &NetworkTwin, schedule: &Schedule, basetime_ns: Ns, recs: &
             None => e.3 += 1,
         }
     }
+    // the clock models are only exact near the data they were learned from
+    let mut warnings = Vec::new();
+    if let (Some(t0), Some(t1)) = (recs.iter().map(|r| r.launch).min(), recs.iter().map(|r| r.launch).max()) {
+        for (name, s) in &twin.switches {
+            match s.clock.last_update() {
+                None => warnings.push(format!("{name}: no live clock data (assumed synced)")),
+                Some(u) if u < t0 - 60_000_000_000 || u > t1 + 60_000_000_000 => warnings.push(format!(
+                    "{name}: clock model learned {:.0} s away from the traffic; run `sync` with --state during the traffic run",
+                    (if u < t0 { t0 - u } else { u - t1 }) as f64 / 1e9
+                )),
+                _ => {}
+            }
+        }
+    }
     let mut flows = Vec::new();
     let (mut all_res, mut all_lat_err, mut means) = (Vec::new(), Vec::new(), Vec::new());
     for (id, (m, p, res, unp, nots)) in per {
@@ -158,5 +174,6 @@ pub fn compare(twin: &NetworkTwin, schedule: &Schedule, basetime_ns: Ns, recs: &
         residual: Stats::of(&all_res),
         flow_mean_residual_std: Stats::of(&means).std,
         latency_error: Stats::of(&all_lat_err),
+        warnings,
     }
 }
