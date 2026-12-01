@@ -34,33 +34,92 @@ $T compare --results <run_experiment results dir>        # twin vs. real frames 
 $T observe --port sw01-p4 --flow 3 --at <tai sec.nsec>   # refine timing from a real frame
 ```
 
-## Monitor live
+Without `--state`, the twin uses the package alone (`basetime.json` for timing, clocks assumed
+synced to ±200 ns). Add `--json` for machine-readable output.
 
-Terminal 1 keeps the twin synced and redraws the clock table and every gated port's open window:
+## Step by step on the testbed
+
+Everything runs on the CNC (S2), in three terminals:
+
+| Terminal | Runs | Stays open? |
+|---|---|---|
+| 1 | build, check, deploy, admit, traffic, compare | no, each command finishes |
+| 2 | `sync --windows` (the twin) | yes, until Ctrl-C |
+| 3 | live views: `state`, `windows`, `frames`, `show` | optional |
+
+**In every terminal, first paste this setup block.** Variables exist only in the terminal that set
+them, and `$T` uses a path relative to Configure-TSN:
+
+```bash
+cd ~/Documents/github/Configure-TSN
+PKG=GCL_Schedules/rerun-dataset-11-tree-rstp-settled/prob3-heuristic-c9-off/11-heuristic-c9off-matrix
+TOPO=network-topology/network-topology-rtas-2027-tree.json
+T="../tsn-digital-twin/target/release/tsn-twin --pkg $PKG --state /tmp/twin.json --hop-delay-ns 1500"
+```
+
+`echo $T` should print the long `tsn-twin` line; empty means the block wasn't run in that terminal.
+Always write `$T`, not `T`. `TOPO` must match how the testbed is cabled (tree as of 2026-12-01).
+
+### Terminal 1: set up the testbed
+
+Skip to step 5 if the package is already deployed and its flows admitted.
+
+```bash
+# 1. build the twin (once, or after code changes)
+(cd ../tsn-digital-twin && cargo build --release)
+
+# 2. check the schedule -- must end with PASS
+python3 deploy-GCL/check_schedule.py --pkg $PKG
+
+# 3. deploy the gate schedule -- every port must print LIVE
+python3 deploy-GCL/configure_gcl.py --gcl-dir $PKG/gcl --topology $TOPO --apply
+
+# 4. admit the flows -- must end with "MST region: all 8 switches share digest" and "State saved"
+#    (ERR(255) on createtree and SSH banner retries are normal); then let MSTP settle
+(cd Network-Configure-Manager && python3 configureManager.py --topology ../$TOPO \
+   --csv ../$PKG/stream-realizable.csv --endpoints ../$PKG/endpoints.json --mstp --apply --password S2=)
+sleep 60
+```
+
+5. Start the twin in Terminal 2, wait for a few rounds, then continue at step 6 below.
+
+### Terminal 2: the twin (keep running)
 
 ```bash
 $T --topology $TOPO sync --interval 1s --windows
 ```
 
-Terminal 2 queries the same live state at any time:
+Every second it prints each switch's clock (offset from the CNC, drift in ppb, ±ns, PTP state),
+then the window each gated port has open right now and which frame is on the wire. It also
+writes `/tmp/twin.json`, which the other terminals read. Stop with Ctrl-C.
+
+### Terminal 3: live views (optional)
 
 ```bash
-watch -n 0.5 "$T state | grep -v 'gates disabled'"
+watch -n 0.5 "$T state | grep -v 'gates disabled'"   # every gated port, refreshed twice a second
+$T windows --port sw08-p2 --queue 7 --duration 2ms    # upcoming windows of one port
+$T frames --port sw08-p2                              # frames a port sends each cycle
+$T show                                               # overview of every switch and port
 ```
 
-## Compare with traffic
+### Terminal 1 again: traffic and comparison (Terminal 2 still running)
 
 ```bash
-python3 Spawning-Flows/run_experiment.py --pkg $PKG --topology $TOPO --duration 30 --packet-log
-$T --hop-delay-ns 1500 compare --results $PKG/results/results-<date> -v
+# 6. 30 s of traffic with per-frame logs; prints "Results: .../results/results-<date>"
+(cd Spawning-Flows && python3 run_experiment.py --pkg ../$PKG --topology ../$TOPO \
+   --duration 30 --ping --packet-log)
+
+# 7. compare the twin with the real frames (use the folder printed in step 6)
+$T compare --results $PKG/results/results-<date> -v
 ```
 
-Per-frame NIC RX timestamps are compared with the twin's predicted last-hop transmission start.
-On the tree testbed (2026-12-01, 1.6 M frames), a 1500 ns hop delay put 18 of 23 flows within
-~300 ns of a constant 430 ns wire delay.
+In `compare`, a well-predicted flow shows a residual of about `430±100` ns: the constant cable/PHY
+delay between the last switch starting the frame and the receiver's NIC timestamp. A flow far from
+that is one the twin predicts wrongly. On 2026-12-01 (tree, 1.6 M frames) 18 of 23 flows were
+within ~300 ns of it. Then stop the twin with Ctrl-C in Terminal 2.
 
-Without `--state`, the twin uses the package alone (`basetime.json` for timing, clocks assumed
-synced to ±200 ns). Add `--json` for machine-readable output.
+If every route fails its ping in step 6, `TOPO` doesn't match the cabling. To use another
+package, change `PKG` in every terminal and redo Terminal 1 from step 2.
 
 ## Limits
 
