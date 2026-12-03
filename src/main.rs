@@ -147,6 +147,21 @@ enum Cmd {
         #[arg(long, default_value_t = 100.0)]
         sigma_ns: f64,
     },
+    /// Write the twin's current state as an OMNeT++/INET TSN simulation (needs --topology)
+    ExportOmnet {
+        /// Output folder for <network>.ned and omnetpp.ini
+        #[arg(long)]
+        out: PathBuf,
+        /// CNC time that becomes simulation time 0: `now`, `now+5ms`, or TAI `<sec>.<nsec>`
+        #[arg(long, default_value = "now")]
+        at: String,
+        /// Simulated time to run
+        #[arg(long, default_value = "100ms")]
+        sim_time: String,
+        /// NED network name
+        #[arg(long, default_value = "TsnTwin")]
+        network: String,
+    },
 }
 
 static NO_FLOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -345,6 +360,33 @@ fn main() -> Result<()> {
                     );
                 }
             }
+        }
+        Cmd::ExportOmnet { out, at, sim_time, network } => {
+            let Some(tp) = &c.topology else { bail!("export-omnet needs --topology: the cabling comes from it") };
+            let topo = load_topology(tp)?;
+            let twin = build(c)?;
+            let basetime_ns = match &c.pkg {
+                Some(dir) => Package::load(dir)?.basetime.map(|b| b.basetime_ns),
+                None => None,
+            };
+            let opt = tsn_twin::omnet::OmnetOptions {
+                network: network.clone(),
+                t0_ref: parse_user_time(at)?,
+                sim_time_limit: sim_time.clone(),
+                hop_delay_ns: c.hop_delay_ns,
+                basetime_ns,
+            };
+            let ex = tsn_twin::omnet::export(&twin, &topo, &opt)?;
+            std::fs::create_dir_all(out)?;
+            let ned = out.join(format!("{network}.ned"));
+            std::fs::write(&ned, &ex.ned)?;
+            std::fs::write(out.join("omnetpp.ini"), &ex.ini)?;
+            for n in &ex.notes {
+                println!("note: {n}");
+            }
+            println!("wrote {} and {}", ned.display(), out.join("omnetpp.ini").display());
+            println!("simulation time 0 = {} TAI (CNC clock)", fmt_sec_nsec(opt.t0_ref));
+            println!("run:  cd {} && opp_run -u Cmdenv -l $INET_ROOT/src/INET -n .:$INET_ROOT/src omnetpp.ini", out.display());
         }
         Cmd::Observe { port, flow, at, sigma_ns } => {
             need_pkg(c, "observe")?;

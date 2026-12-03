@@ -19,6 +19,7 @@
 pub mod clock;
 pub mod compare;
 pub mod gcl;
+pub mod omnet;
 pub mod package;
 pub mod probe;
 pub mod replay;

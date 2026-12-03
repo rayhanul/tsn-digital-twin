@@ -368,6 +368,41 @@ time given was 1.452 µs after the twin's prediction (`residual`), so the twin s
 timing by that much (`phase bias`, ±100 ns uncertainty) and saves it. Repeated observations are
 averaged. Only use it with real measured times: a wrong one shifts the port's predictions.
 
+### `export-omnet`: hand the current state to OMNeT++/INET
+
+The twin stays live; OMNeT++ is for what-if questions that can run faster than real time
+(a new schedule, a switchover order, more drift). This writes the twin as it is now:
+
+```bash
+$T --topology $TOPO export-omnet --out /tmp/twin-omnet            # time 0 = now
+$T --topology $TOPO export-omnet --out /tmp/twin-omnet --at 1796152114.148000000 --sim-time 1s
+```
+
+```
+simulation time 0 = 1796312599.130997034 TAI (CNC clock)
+```
+
+It writes `TsnTwin.ned` and `omnetpp.ini`, containing:
+
+| From the twin | In INET |
+|---|---|
+| cabling from `TOPO` | `TsnSwitch` / `TsnDevice` linked by 1 Gb/s links with the hop delay (`--hop-delay-ns`) |
+| each port's live gate list | 8 `PeriodicGate`s per port, `offset` = where that port is in its cycle at time 0 |
+| each switch's drift | `ConstantDriftOscillator`, e.g. `driftRate = 0.001527ppm` (1.5 ppb) |
+| flows from `PKG` (if given) | UDP talkers with their PCP, launching at the same times as on the testbed |
+
+Run it with INET 4.5 or later:
+
+```bash
+cd /tmp/twin-omnet && opp_run -u Cmdenv -l $INET_ROOT/src/INET -n .:$INET_ROOT/src omnetpp.ini
+```
+
+Not yet run against a real OMNeT++ install. Before trusting results, check:
+
+- the INET parameter names match the installed version;
+- the PCP-to-queue mapping matches the switches;
+- the frame size (UDP payload = `size` − 50 B) matches.
+
 ## How it works
 
 - **Gate schedule**: read from each switch (the gate list it really runs and when it started),

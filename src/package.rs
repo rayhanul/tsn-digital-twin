@@ -178,6 +178,9 @@ pub struct TopoNode {
     pub ip: String,
     #[serde(default)]
     pub username: String,
+    /// Cabling: switches `{pN: {node, port?}}`, end stations `{node, port}`.
+    #[serde(default)]
+    pub links: serde_json::Value,
 }
 
 pub fn load_topology(path: &Path) -> Result<BTreeMap<String, TopoNode>> {
