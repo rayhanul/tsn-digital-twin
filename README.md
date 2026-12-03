@@ -391,17 +391,27 @@ It writes `TsnTwin.ned` and `omnetpp.ini`, containing:
 | each switch's drift | `ConstantDriftOscillator`, e.g. `driftRate = 0.001527ppm` (1.5 ppb) |
 | flows from `PKG` (if given) | UDP talkers with their PCP, launching at the same times as on the testbed |
 
-Run it with INET 4.5 or later:
+OMNeT++ 6.5.0 and INET 4.7.0 are installed in `~/omnetpp-6.5.0` (headless). To run:
 
 ```bash
+cd ~/omnetpp-6.5.0 && . .venv/bin/activate && . ./setenv -f && cd -
+export INET_ROOT=~/omnetpp-6.5.0/samples/inet-4.7.0
 cd /tmp/twin-omnet && opp_run -u Cmdenv -l $INET_ROOT/src/INET -n .:$INET_ROOT/src omnetpp.ini
 ```
 
-Not yet run against a real OMNeT++ install. Before trusting results, check:
+Results land in `results/`. Each flow's latency is the `packetLifeTime` of its sink app
+(`display-name = "flow N sink"` in `omnetpp.ini`), e.g.
+`opp_scavetool export -f 'name=~"packetLifeTime:histogram"' -F CSV-R -o life.csv results/*.sca`.
 
-- the INET parameter names match the installed version;
-- the PCP-to-queue mapping matches the switches;
-- the frame size (UDP payload = `size` − 50 B) matches.
+Checked on the testbed schedule (20 ms simulated): all 29 flows were delivered, and each flow's
+worst latency was within 0.1–0.64 µs of the twin's replay (INET is slightly earlier; the
+export keeps the per-switch phase offsets the replay ignores). Flows whose frames have
+different latencies within a cycle (e.g. 4 and 42) are bimodal in INET as on the testbed.
+
+Things INET doesn't model the way the switches do: switch processing is link delay (so the
+last link to a receiver adds one extra hop delay), the guard band is INET's implicit one (a
+frame starts only if it ends before the gate closes), and the gate list is fixed for the run
+(no switchover).
 
 ## How it works
 

@@ -28,7 +28,9 @@ use crate::twin::NetworkTwin;
 /// Ethernet 14 + 802.1Q 4 + FCS 4 + IPv4 20 + UDP 8.
 pub const UDP_FRAME_OVERHEAD: u64 = 50;
 /// First UDP port used for flows: flow `id` uses `FLOW_PORT_BASE + id`.
-pub const FLOW_PORT_BASE: i64 = 1000;
+pub const FLOW_PORT_BASE: i64 = 10000;
+/// Talkers send from `SRC_PORT_BASE + id` (fixed, so they never collide with a sink).
+pub const SRC_PORT_BASE: i64 = 20000;
 
 #[derive(Debug, Clone)]
 pub struct OmnetOptions {
@@ -186,6 +188,8 @@ pub fn export(twin: &NetworkTwin, topo: &BTreeMap<String, TopoNode>, opt: &Omnet
         }
         writeln!(w, "*.{name}.clock.typename = \"OscillatorBasedClock\"")?;
         writeln!(w, "*.{name}.clock.oscillator.typename = \"ConstantDriftOscillator\"")?;
+        // INET scales whole intervals by the drift factor, so ppb drift survives a 1 ns tick
+        writeln!(w, "*.{name}.clock.oscillator.nominalTickLength = 1ns")?;
         writeln!(w, "*.{name}.clock.oscillator.driftRate = {:.6}ppm", s.clock.drift_ppb() / 1000.0)?;
         writeln!(w, "*.{name}.eth[*].macLayer.queue.transmissionGate[*].clockModule = \"^.^.^.^.clock\"")?;
         writeln!(w, "*.{name}.hasEgressTrafficShaping = true")?;
@@ -193,6 +197,7 @@ pub fn export(twin: &NetworkTwin, topo: &BTreeMap<String, TopoNode>, opt: &Omnet
     writeln!(w, "**.macLayer.queue.numTrafficClasses = 8")?;
 
     writeln!(w, "\n# ---- gate lists (live from the switches where synced), positioned at time 0 ----")?;
+    let mut any_disabled = false;
     for (name, s) in &twin.switches {
         let local_t0 = s.clock.local_from_ref(opt.t0_ref);
         for (pname, p) in &s.ports {
@@ -200,6 +205,7 @@ pub fn export(twin: &NetworkTwin, topo: &BTreeMap<String, TopoNode>, opt: &Omnet
             let Some(&idx) = eth.get(&(name.clone(), port.to_string())) else { continue };
             if !p.gate_enabled || p.gcl.cycle_ns <= 0 {
                 writeln!(w, "# {pname} (eth[{idx}]): gates disabled, all queues open")?;
+                any_disabled = true;
                 continue;
             }
             let anchor = match (p.anchor_local, opt.basetime_ns) {
@@ -224,8 +230,10 @@ pub fn export(twin: &NetworkTwin, topo: &BTreeMap<String, TopoNode>, opt: &Omnet
             }
         }
     }
-    writeln!(w, "# ports without a gate list keep every gate open")?;
-    writeln!(w, "**.transmissionGate[*].initiallyOpen = true\n**.transmissionGate[*].durations = []")?;
+    if any_disabled {
+        writeln!(w, "# ports without a gate list keep every gate open")?;
+        writeln!(w, "**.transmissionGate[*].initiallyOpen = true\n**.transmissionGate[*].durations = []")?;
+    }
 
     // ---- flows ----
     let flows: Vec<usize> = (0..twin.schedule.flows.len())
@@ -258,6 +266,7 @@ pub fn export(twin: &NetworkTwin, topo: &BTreeMap<String, TopoNode>, opt: &Omnet
                 let k = format!("*.{h}.app[{a}]");
                 writeln!(w, "{k}.typename = \"UdpSourceApp\"\n{k}.display-name = \"flow {}\"", f.id)?;
                 writeln!(w, "{k}.io.destAddress = \"{}\"\n{k}.io.destPort = {}", f.dst, FLOW_PORT_BASE + f.id)?;
+                writeln!(w, "{k}.io.localPort = {}", SRC_PORT_BASE + f.id)?;
                 writeln!(w, "{k}.source.packetLength = {}B", f.size.saturating_sub(UDP_FRAME_OVERHEAD).max(1))?;
                 writeln!(w, "{k}.source.productionInterval = {}ns", f.period)?;
                 writeln!(w, "{k}.source.initialProductionOffset = {}ns", launch_offset(&twin.schedule, i, opt.t0_ref, grid))?;
